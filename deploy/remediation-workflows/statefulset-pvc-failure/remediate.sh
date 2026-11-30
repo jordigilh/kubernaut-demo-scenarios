@@ -141,11 +141,16 @@ fi
 # the template declares none.
 DEFAULT_STORAGE_CLASS=""
 DEFAULT_SC_COUNT=0
+SC_READABLE=true
 if [ -z "${STORAGE_CLASS}" ]; then
-  DEFAULT_SC_TABLE=$(kubectl get storageclass -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.annotations.storageclass\.kubernetes\.io/is-default-class}{" "}{.metadata.annotations.storageclass\.beta\.kubernetes\.io/is-default-class}{"\n"}{end}' 2>/dev/null || echo "")
-  DEFAULT_SC_COUNT=$(printf '%s\n' "${DEFAULT_SC_TABLE}" | awk '$2 == "true" || $3 == "true"' | wc -l | tr -d ' ')
-  if [ "${DEFAULT_SC_COUNT}" -eq 1 ]; then
-    DEFAULT_STORAGE_CLASS=$(printf '%s\n' "${DEFAULT_SC_TABLE}" | awk '$2 == "true" || $3 == "true" {print $1; exit}')
+  if DEFAULT_SC_TABLE=$(kubectl get storageclass -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.annotations.storageclass\.kubernetes\.io/is-default-class}{" "}{.metadata.annotations.storageclass\.beta\.kubernetes\.io/is-default-class}{"\n"}{end}' 2>/dev/null); then
+    DEFAULT_SC_COUNT=$(printf '%s\n' "${DEFAULT_SC_TABLE}" | awk '$2 == "true" || $3 == "true"' | wc -l | tr -d ' ')
+    if [ "${DEFAULT_SC_COUNT}" -eq 1 ]; then
+      DEFAULT_STORAGE_CLASS=$(printf '%s\n' "${DEFAULT_SC_TABLE}" | awk '$2 == "true" || $3 == "true" {print $1; exit}')
+    fi
+  else
+    SC_READABLE=false
+    echo "WARNING: Cannot read StorageClasses (RBAC or API error); the provisioner pre-check will be skipped."
   fi
 fi
 EFFECTIVE_STORAGE_CLASS="${STORAGE_CLASS:-${DEFAULT_STORAGE_CLASS}}"
@@ -309,12 +314,16 @@ if [ "${EXISTING_PHASE}" = "Pending" ]; then
     -o jsonpath='{.spec.storageClassName}' 2>/dev/null || echo "")
   PVC_VOLUME_NAME=$(kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
     -o jsonpath='{.spec.volumeName}' 2>/dev/null || echo "")
-  if [ -z "${STORAGE_CLASS}" ] && [ "${DEFAULT_SC_COUNT}" -gt 1 ]; then
+  if [ -z "${STORAGE_CLASS}" ] && [ "${SC_READABLE}" = "true" ] && [ "${DEFAULT_SC_COUNT}" -gt 1 ]; then
     echo "ERROR: ${DEFAULT_SC_COUNT} StorageClasses are marked default, so the claim's effective class cannot be determined. Set storageClassName on the volumeClaimTemplate or fix the cluster default before rerunning."
     exit 1
   fi
-  if [ "${PVC_STORAGE_CLASS}" = "${EFFECTIVE_STORAGE_CLASS}" ] && [ -z "${PVC_VOLUME_NAME}" ]; then
-    echo "PVC ${MISSING_PVC} already uses '${EFFECTIVE_STORAGE_CLASS:-<none>}'; giving it ${PVC_BINDING_GRACE}s to bind before concluding the provisioner is unhealthy."
+  if [ -z "${STORAGE_CLASS}" ] && [ "${SC_READABLE}" = "true" ] && [ -z "${EFFECTIVE_STORAGE_CLASS}" ]; then
+    echo "ERROR: PVC ${MISSING_PVC} requests no storage class and the cluster has no default StorageClass, so it can never bind. Create a default StorageClass or set storageClassName on the volumeClaimTemplate."
+    exit 1
+  fi
+  if [ "${SC_READABLE}" = "true" ] && [ "${PVC_STORAGE_CLASS}" = "${EFFECTIVE_STORAGE_CLASS}" ] && [ -z "${PVC_VOLUME_NAME}" ]; then
+    echo "PVC ${MISSING_PVC} already uses '${EFFECTIVE_STORAGE_CLASS}'; giving it ${PVC_BINDING_GRACE}s to bind before concluding the claim itself is at fault."
     GRACE=0
     while [ "${GRACE}" -lt "${PVC_BINDING_GRACE}" ]; do
       sleep "${VERIFY_INTERVAL}"
@@ -327,7 +336,7 @@ if [ "${EXISTING_PHASE}" = "Pending" ]; then
     if [ "${EXISTING_PHASE}" = "Bound" ]; then
       echo "PVC ${MISSING_PVC} bound during the grace window; no repair needed."
     else
-      echo "ERROR: PVC ${MISSING_PVC} already requests '${EFFECTIVE_STORAGE_CLASS:-<none>}' and is still Pending after ${PVC_BINDING_GRACE}s; the StorageClass or its provisioner is unhealthy, not the claim. Fix the storage backend instead."
+      echo "ERROR: PVC ${MISSING_PVC} did not bind within ${PVC_BINDING_GRACE}s although it requests '${EFFECTIVE_STORAGE_CLASS}'. Check the StorageClass provisioner, the claim's events (kubectl describe pvc ${MISSING_PVC} -n ${TARGET_RESOURCE_NAMESPACE}) and whether the pod can be scheduled -- a WaitForFirstConsumer claim only binds once its pod is. Recreating the claim would not help."
       exit 1
     fi
   fi
@@ -443,5 +452,18 @@ if [ "${NEW_READY}" = "${DESIRED}" ] && [ "${PVC_STATUS}" = "Bound" ]; then
   echo "=== SUCCESS: PVC fixed, all ${DESIRED} StatefulSet replicas ready ==="
 else
   echo "WARNING: Not all replicas ready or PVC not Bound (${NEW_READY}/${DESIRED}, PVC ${PVC_STATUS:-absent}). May need more time."
+  # Name any other unbound claim, otherwise the verdict sends the operator after
+  # the wrong thing: this run repairs a single ordinal.
+  for i in $(seq 0 $((DESIRED - 1))); do
+    OTHER_PVC="${VCT_NAME}-${TARGET_RESOURCE_NAME}-${i}"
+    if [ "${OTHER_PVC}" = "${MISSING_PVC}" ]; then
+      continue
+    fi
+    OTHER_PHASE=$(kubectl get pvc "${OTHER_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+      -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
+    if [ -z "${OTHER_PHASE}" ] || [ "${OTHER_PHASE}" != "Bound" ]; then
+      echo "NOTE: Another claim of this StatefulSet is also not Bound: ${OTHER_PVC} (phase=${OTHER_PHASE:-absent}). A rerun repairs the next one."
+    fi
+  done
   exit 1
 fi

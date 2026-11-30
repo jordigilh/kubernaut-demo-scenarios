@@ -75,6 +75,20 @@ deletes the stuck pod and the broken PVC, recreates the PVC from the
 then restores the replica count. The pod recovers and the workflow verifies that
 the PVC is `Bound` before reporting success.
 
+It refuses, with an explicit reason, instead of guessing:
+
+- a claim that already requests the template's storage class and still has not
+  bound after `PVC_BINDING_GRACE` seconds (default 10) — the message points at
+  the provisioner, the claim's events and pod schedulability, because a
+  `WaitForFirstConsumer` claim only binds once its pod is scheduled;
+- a cluster with more than one default StorageClass, or with no default while the
+  claim requests none (it could never bind);
+- a StatefulSet with anything other than exactly one `volumeClaimTemplate`, or a
+  PVC name that does not follow `<template>-<statefulset>-<ordinal>`.
+
+`VERIFY_TIMEOUT`, `VERIFY_INTERVAL` and `PVC_BINDING_GRACE` are internal knobs of
+the script; the workflow parameters are only the target resource ones.
+
 ## Prerequisites
 
 | Component | Requirement |

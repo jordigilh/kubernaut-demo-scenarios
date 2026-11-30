@@ -105,6 +105,10 @@ case "${cmd}" in
         esac
         ;;
       storageclass|storageclasses)
+        if [ "${MOCK_SC_READ_FAIL:-false}" = "true" ]; then
+          printf '%s\n' 'Error from server (Forbidden): storageclasses.storage.k8s.io is forbidden' >&2
+          exit 1
+        fi
         if [ -n "${MOCK_DEFAULT_SC_MULTI:-}" ]; then
           for sc in ${MOCK_DEFAULT_SC_MULTI}; do
             printf '%s true -\n' "${sc}"
@@ -512,8 +516,12 @@ rc=0
 out="$(run_remediate "${state}" MOCK_STORAGE_CLASS='' MOCK_DEFAULT_SC=standard PVC_BINDING_GRACE=0 2>&1)" || rc=$?
 [ "${rc}" -ne 0 ] || fail "a provisioner-side Pending PVC was treated as remediable"
 case "${out}" in
-  *"provisioner is unhealthy"*) ;;
+  *"did not bind within"*) ;;
   *) fail "provisioner diagnosis was not reported: ${out}" ;;
+esac
+case "${out}" in
+  *"pod can be scheduled"*) ;;
+  *) fail "the diagnosis does not mention pod schedulability (WaitForFirstConsumer): ${out}" ;;
 esac
 [ -z "$(line_of "${state}/actions.log" "kubectl delete")" ] \
   || fail "the PVC was deleted although recreating it would not help"
@@ -742,13 +750,82 @@ state="${TMP_DIR}/bound-reschedule"
 seed_state "${state}" "Bound" 3
 printf 'Bound' > "${state}/pvc_data-kv-store-0"
 printf 'Bound' > "${state}/pvc_data-kv-store-1"
+rc=0
 out="$(run_remediate "${state}" TARGET_PVC=data-kv-store-2 MOCK_READY_FORCE=2 \
-  VERIFY_TIMEOUT=2 VERIFY_INTERVAL=1 2>&1)" || true
+  VERIFY_TIMEOUT=2 VERIFY_INTERVAL=1 2>&1)" || rc=$?
+[ "${rc}" -ne 0 ] || fail "unready replicas were reported as success"
 grep -q 'delete pod kv-store-2' "${state}/actions.log" \
   || fail "a Bound claim with a stuck pod did not trigger a reschedule"
 case "${out}" in
   *"already exists and is Bound"*) ;;
   *) fail "Bound-target reschedule path was not taken: ${out}" ;;
+esac
+
+# 27. No default StorageClass and no class on the claim: it can never bind, and
+#     the message must say that rather than blame a provisioner.
+state="${TMP_DIR}/no-default-sc"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf '' > "${state}/pvc_sc_data-kv-store-2"
+rc=0
+out="$(run_remediate "${state}" MOCK_STORAGE_CLASS='' PVC_BINDING_GRACE=0 2>&1)" || rc=$?
+[ "${rc}" -ne 0 ] || fail "a claim that can never bind was accepted"
+case "${out}" in
+  *"no default StorageClass"*) ;;
+  *) fail "missing default StorageClass was not diagnosed: ${out}" ;;
+esac
+
+# 27b. StorageClasses unreadable (RBAC/API): warn and skip the pre-check
+#      instead of blaming the claim.
+state="${TMP_DIR}/sc-unreadable"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'standard' > "${state}/pvc_sc_data-kv-store-2"
+out="$(run_remediate "${state}" MOCK_STORAGE_CLASS='' MOCK_SC_READ_FAIL=true 2>&1)" \
+  || fail "an unreadable StorageClass list broke the run: ${out}"
+case "${out}" in
+  *"Cannot read StorageClasses"*) ;;
+  *) fail "unreadable StorageClasses were not reported: ${out}" ;;
+esac
+case "${out}" in
+  *"SUCCESS"*) ;;
+  *) fail "the repair did not proceed with the pre-check skipped: ${out}" ;;
+esac
+
+# 27d. Unreadable StorageClasses must not turn into a claim refusal when the
+#      claim's class is empty too.
+state="${TMP_DIR}/sc-unreadable-empty-class"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf '' > "${state}/pvc_sc_data-kv-store-2"
+out="$(run_remediate "${state}" MOCK_STORAGE_CLASS='' MOCK_SC_READ_FAIL=true 2>&1)" \
+  || fail "an unreadable StorageClass list refused an empty-class claim: ${out}"
+case "${out}" in
+  *"Cannot read StorageClasses"*) ;;
+  *) fail "unreadable StorageClasses were not reported: ${out}" ;;
+esac
+case "${out}" in
+  *"SUCCESS"*) ;;
+  *) fail "an empty-class claim was not repaired when the pre-check was skipped: ${out}" ;;
+esac
+
+# 27c. A second unbound claim is named in the verdict instead of a bare warning.
+state="${TMP_DIR}/second-unbound"
+seed_state "${state}" "Pending" 3
+printf 'Pending' > "${state}/pvc_data-kv-store-0"
+printf 'broken-storage-class' > "${state}/pvc_sc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'broken-storage-class' > "${state}/pvc_sc_data-kv-store-2"
+rc=0
+out="$(run_remediate "${state}" TARGET_PVC=data-kv-store-2 MOCK_READY_OVERRIDE=2 \
+  VERIFY_TIMEOUT=2 VERIFY_INTERVAL=1 2>&1)" || rc=$?
+[ "${rc}" -ne 0 ] || fail "an unready StatefulSet was reported as success"
+case "${out}" in
+  *"Another claim of this StatefulSet is also not Bound: data-kv-store-0"*) ;;
+  *) fail "the second unbound claim was not named: ${out}" ;;
 esac
 
 # 28. Readiness that flips during the final interval must not be missed.
@@ -765,7 +842,8 @@ case "${out}" in
   *) fail "the final readiness re-read was missing: ${out}" ;;
 esac
 
-# 27. Contract guards for the reporter-facing fix and the runner RBAC.grep -Fq 'PVC_PHASE' "${REMEDIATE}" || fail "Phase 1 no longer reads .status.phase"
+# 28. Contract guards for the reporter-facing fix and the runner RBAC.
+grep -Fq 'PVC_PHASE' "${REMEDIATE}" || fail "Phase 1 no longer reads .status.phase"
 # shellcheck disable=SC2016  # the pattern is literal source text, not an expansion
 grep -Fq '"${PVC_PHASE}" != "Bound"' "${REMEDIATE}" \
   || fail "Phase 1 no longer accepts non-Bound PVCs"
