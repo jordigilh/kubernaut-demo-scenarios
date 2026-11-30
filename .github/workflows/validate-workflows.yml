@@ -113,6 +113,20 @@ jobs:
       - name: Exercise GitOps synchronized-revision rollback contract
         run: bash deploy/remediation-workflows/gitops-drift/test-remediate.sh
 
+  statefulset-pvc-contract:
+    name: StatefulSet PVC remediation contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Exercise non-Bound PVC selection (kubernaut-demo-scenarios#467)
+        run: bash deploy/remediation-workflows/statefulset-pvc-failure/test-remediate.sh
+
+      - name: Exercise non-Bound PVC selection under dash (job image shell)
+        run: REMEDIATE_SHELL=dash bash deploy/remediation-workflows/statefulset-pvc-failure/test-remediate.sh
+
   demo-monitoring-contract:
     name: demo Metrics API readiness contract
     runs-on: ubuntu-latest

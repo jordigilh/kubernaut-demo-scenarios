@@ -65,76 +65,41 @@ echo "Stuck pods: ${PENDING_PODS}"
 if [ -n "${TARGET_PVC:-}" ]; then
   MISSING_PVC="${TARGET_PVC}"
 else
+  # A broken PVC can be absent *or* present but not Bound (#467). The scenario's
+  # injector deliberately leaves a Pending PVC behind, because a deleted PVC is
+  # recreated by the StatefulSet controller before a workflow can act on it.
   MISSING_PVC=""
   for i in $(seq 0 $((DESIRED - 1))); do
     PVC_NAME="${VCT_NAME}-${TARGET_RESOURCE_NAME}-${i}"
-    if ! kubectl get pvc "${PVC_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" >/dev/null 2>&1; then
+    PVC_PHASE=$(kubectl get pvc "${PVC_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+      -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
+    if [ -z "${PVC_PHASE}" ] || [ "${PVC_PHASE}" != "Bound" ]; then
       MISSING_PVC="${PVC_NAME}"
+      echo "Unbound PVC: ${PVC_NAME} (phase=${PVC_PHASE:-absent})"
       break
     fi
   done
 fi
 
 if [ -z "${MISSING_PVC:-}" ]; then
-  echo "ERROR: Could not identify missing PVC"
+  echo "ERROR: All PVCs are Bound; no unbound PVC to repair (issue may be different than expected)"
   exit 1
 fi
 echo "Missing PVC: ${MISSING_PVC}"
-echo "Validated: StatefulSet has missing PVC causing stuck pod."
+echo "Validated: StatefulSet has an unbound PVC causing stuck pod."
 
 echo "=== Phase 2: Action ==="
 
-POD_INDEX=$(echo "${MISSING_PVC}" | grep -o '[0-9]*$')
-STUCK_POD="${TARGET_RESOURCE_NAME}-${POD_INDEX}"
+POD_INDEX=$(echo "${MISSING_PVC}" | grep -o '[0-9]*$' || true)
+STUCK_POD=""
+if [ -n "${POD_INDEX}" ]; then
+  STUCK_POD="${TARGET_RESOURCE_NAME}-${POD_INDEX}"
+fi
 
 EXISTING_PHASE=$(kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
   -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
 
-if [ -n "${EXISTING_PHASE}" ] && [ "${EXISTING_PHASE}" = "Bound" ]; then
-  echo "PVC ${MISSING_PVC} already exists and is Bound (auto-healed by StatefulSet controller)."
-  echo "Deleting stuck pod to trigger reschedule..."
-  kubectl delete pod "${STUCK_POD}" -n "${TARGET_RESOURCE_NAMESPACE}" --ignore-not-found --grace-period=0
-elif [ -n "${EXISTING_PHASE}" ]; then
-  echo "PVC ${MISSING_PVC} exists but is ${EXISTING_PHASE} (not Bound)."
-  echo "Deleting stuck pod ${STUCK_POD} to release PVC protection finalizer..."
-  kubectl delete pod "${STUCK_POD}" -n "${TARGET_RESOURCE_NAMESPACE}" --ignore-not-found --grace-period=0
-  sleep 3
-  echo "Deleting broken PVC ${MISSING_PVC}..."
-  kubectl delete pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" --wait=true --timeout=15s 2>/dev/null || true
-  sleep 2
-
-  RECHECK_PHASE=$(kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
-    -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
-  if [ "${RECHECK_PHASE}" = "Bound" ]; then
-    echo "PVC was auto-recreated and bound by StatefulSet controller."
-  elif [ -z "${RECHECK_PHASE}" ]; then
-    echo "PVC deleted. Recreating ${MISSING_PVC}..."
-    PVC_YAML="/tmp/pvc-${MISSING_PVC}.yaml"
-    cat > "${PVC_YAML}" <<PVCEOF
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: ${MISSING_PVC}
-  namespace: ${TARGET_RESOURCE_NAMESPACE}
-  labels:
-    app: ${TARGET_RESOURCE_NAME}
-spec:
-  accessModes:
-  - ReadWriteOnce
-  resources:
-    requests:
-      storage: ${STORAGE_SIZE}
-PVCEOF
-    if [ -n "${STORAGE_CLASS}" ]; then
-      echo "  storageClassName: ${STORAGE_CLASS}" >> "${PVC_YAML}"
-    fi
-    kubectl apply -f "${PVC_YAML}"
-    rm -f "${PVC_YAML}"
-  else
-    echo "WARNING: PVC still in ${RECHECK_PHASE} state after delete attempt."
-  fi
-else
-  echo "PVC ${MISSING_PVC} does not exist. Creating..."
+create_pvc() {
   PVC_YAML="/tmp/pvc-${MISSING_PVC}.yaml"
   cat > "${PVC_YAML}" <<PVCEOF
 apiVersion: v1
@@ -156,25 +121,95 @@ PVCEOF
   fi
   kubectl apply -f "${PVC_YAML}"
   rm -f "${PVC_YAML}"
+}
+
+pvc_phase() {
+  kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+    -o jsonpath='{.status.phase}' 2>/dev/null || echo ""
+}
+
+if [ -n "${EXISTING_PHASE}" ] && [ "${EXISTING_PHASE}" = "Bound" ]; then
+  echo "PVC ${MISSING_PVC} already exists and is Bound (auto-healed by StatefulSet controller)."
   echo "Deleting stuck pod to trigger reschedule..."
   kubectl delete pod "${STUCK_POD}" -n "${TARGET_RESOURCE_NAMESPACE}" --ignore-not-found --grace-period=0
+elif [ -n "${POD_INDEX}" ]; then
+  # Deterministic replacement (#467): scale below the affected ordinal so the
+  # StatefulSet controller cannot recreate the pod (and hold the PVC protection
+  # finalizer) while the broken PVC is being replaced.
+  echo "PVC ${MISSING_PVC} is ${EXISTING_PHASE:-absent} (not Bound). Replacing it with a healthy PVC."
+  ORIGINAL_REPLICAS=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+    -o jsonpath='{.spec.replicas}' 2>/dev/null || echo "${DESIRED}")
+  restore_replicas() {
+    kubectl scale statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+      --replicas="${ORIGINAL_REPLICAS}" >/dev/null 2>&1 || true
+  }
+  trap restore_replicas EXIT
+  trap 'restore_replicas; exit 1' INT TERM
+
+  echo "Scaling StatefulSet to ${POD_INDEX} replica(s) to release ${STUCK_POD}..."
+  kubectl scale statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+    --replicas="${POD_INDEX}"
+  kubectl wait --for=delete "pod/${STUCK_POD}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+    --timeout=60s 2>/dev/null || true
+
+  if [ -n "${EXISTING_PHASE}" ]; then
+    echo "Deleting broken PVC ${MISSING_PVC}..."
+    kubectl delete pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+      --wait=true --timeout=60s 2>/dev/null || true
+    WAITED=0
+    while [ -n "$(pvc_phase)" ]; do
+      if [ "${WAITED}" -ge 60 ]; then
+        echo "ERROR: PVC ${MISSING_PVC} still in $(pvc_phase) state after delete attempt."
+        exit 1
+      fi
+      sleep 2
+      WAITED=$((WAITED + 2))
+    done
+    echo "PVC ${MISSING_PVC} deleted."
+  fi
+
+  create_pvc
+
+  restore_replicas
+  trap - EXIT INT TERM
+else
+  # No ordinal in the PVC name (explicit TARGET_PVC): keep the generic path.
+  echo "PVC ${MISSING_PVC} exists but is ${EXISTING_PHASE:-absent} (not Bound)."
+  if [ -n "${STUCK_POD}" ]; then
+    echo "Deleting stuck pod ${STUCK_POD} to release PVC protection finalizer..."
+    kubectl delete pod "${STUCK_POD}" -n "${TARGET_RESOURCE_NAMESPACE}" --ignore-not-found --grace-period=0
+    sleep 3
+  fi
+  if [ -n "${EXISTING_PHASE}" ]; then
+    echo "Deleting broken PVC ${MISSING_PVC}..."
+    kubectl delete pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+      --wait=true --timeout=60s 2>/dev/null || true
+  fi
+  create_pvc
 fi
 
-echo "Waiting for StatefulSet to reconcile (30s)..."
-sleep 30
+echo "Waiting for StatefulSet to reconcile (up to 120s)..."
+NEW_READY="0"
+ELAPSED=0
+while [ "${ELAPSED}" -lt 120 ]; do
+  NEW_READY=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+    -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
+  if [ "${NEW_READY}" = "${DESIRED}" ]; then
+    break
+  fi
+  sleep 5
+  ELAPSED=$((ELAPSED + 5))
+done
 
 echo "=== Phase 3: Verify ==="
-NEW_READY=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
-  -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
 echo "Replicas: ${NEW_READY}/${DESIRED} ready"
 
-PVC_STATUS=$(kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
-  -o jsonpath='{.status.phase}' 2>/dev/null || echo "Unknown")
+PVC_STATUS=$(pvc_phase)
 echo "PVC ${MISSING_PVC} status: ${PVC_STATUS}"
 
-if [ "${NEW_READY}" = "${DESIRED}" ]; then
+if [ "${NEW_READY}" = "${DESIRED}" ] && [ "${PVC_STATUS}" = "Bound" ]; then
   echo "=== SUCCESS: PVC fixed, all ${DESIRED} StatefulSet replicas ready ==="
 else
-  echo "WARNING: Not all replicas ready yet (${NEW_READY}/${DESIRED}). May need more time."
+  echo "WARNING: Not all replicas ready or PVC not Bound (${NEW_READY}/${DESIRED}, PVC ${PVC_STATUS:-absent}). May need more time."
   exit 1
 fi
