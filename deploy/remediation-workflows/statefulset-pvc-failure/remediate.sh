@@ -7,6 +7,14 @@ set -e
 # test can exercise the not-ready path without waiting two minutes.
 VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-120}"
 VERIFY_INTERVAL="${VERIFY_INTERVAL:-5}"
+case "${VERIFY_TIMEOUT}" in ''|*[!0-9]*) VERIFY_TIMEOUT=120 ;; esac
+case "${VERIFY_INTERVAL}" in ''|*[!0-9]*) VERIFY_INTERVAL=5 ;; esac
+if [ "${VERIFY_INTERVAL}" -lt 1 ]; then
+  VERIFY_INTERVAL=5
+fi
+if [ "${VERIFY_TIMEOUT}" -lt 1 ]; then
+  VERIFY_TIMEOUT=120
+fi
 
 # When the RCA targets a PVC (e.g. data-kv-store-2), derive the owning
 # StatefulSet name. PVC naming convention: <vct>-<sts>-<ordinal>.
@@ -44,14 +52,33 @@ echo "Checking StatefulSet ${TARGET_RESOURCE_NAME} in ${TARGET_RESOURCE_NAMESPAC
 # deadline) between the scale-down and the restore: the pre-scale replica count
 # is recorded on the StatefulSet so it survives the process. Without this, a
 # retry would read the reduced spec.replicas as healthy.
+RECOVERED=false
 PRE_SCALE_REPLICAS=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
   -o jsonpath='{.metadata.annotations.kubernaut\.ai/pre-scale-replicas}' 2>/dev/null || echo "")
 if [ -n "${PRE_SCALE_REPLICAS}" ]; then
-  echo "Found interrupted-run marker: ${PRE_SCALE_ANNOTATION}=${PRE_SCALE_REPLICAS}. Restoring replicas..."
-  kubectl scale statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
-    --replicas="${PRE_SCALE_REPLICAS}"
-  kubectl annotate statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
-    "${PRE_SCALE_ANNOTATION}-" >/dev/null
+  case "${PRE_SCALE_REPLICAS}" in
+    ''|*[!0-9]*)
+      echo "WARNING: Ignoring unusable ${PRE_SCALE_ANNOTATION} value '${PRE_SCALE_REPLICAS}'."
+      kubectl annotate statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+        "${PRE_SCALE_ANNOTATION}-" >/dev/null
+      ;;
+    *)
+      CURRENT_REPLICAS=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+        -o jsonpath='{.spec.replicas}' 2>/dev/null || echo "0")
+      if [ "${CURRENT_REPLICAS}" -lt "${PRE_SCALE_REPLICAS}" ]; then
+        echo "Found interrupted-run marker: ${PRE_SCALE_ANNOTATION}=${PRE_SCALE_REPLICAS}. Restoring replicas..."
+        kubectl scale statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+          --replicas="${PRE_SCALE_REPLICAS}"
+        RECOVERED=true
+      else
+        # Someone scaled the StatefulSet past the recorded count (HPA, operator,
+        # human). Never shrink it back just because a stale marker says so.
+        echo "Found stale interrupted-run marker (${PRE_SCALE_REPLICAS}) but spec.replicas is already ${CURRENT_REPLICAS}; leaving replicas unchanged."
+      fi
+      kubectl annotate statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+        "${PRE_SCALE_ANNOTATION}-" >/dev/null
+      ;;
+  esac
 fi
 
 READY=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
@@ -59,6 +86,24 @@ READY=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_
 DESIRED=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
   -o jsonpath='{.spec.replicas}')
 echo "Replicas: ${READY}/${DESIRED} ready"
+
+if [ "${RECOVERED}" = "true" ] && [ "${READY}" != "${DESIRED}" ]; then
+  # A scale-up is asynchronous: wait for it before deciding the run has nothing
+  # to do, otherwise a recovery that already repaired the PVC would fall through
+  # to "All PVCs are Bound" and fail.
+  echo "Waiting for the recovered StatefulSet to become ready (up to ${VERIFY_TIMEOUT}s)..."
+  ELAPSED=0
+  while [ "${ELAPSED}" -lt "${VERIFY_TIMEOUT}" ]; do
+    READY=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+      -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
+    if [ "${READY}" = "${DESIRED}" ]; then
+      break
+    fi
+    sleep "${VERIFY_INTERVAL}"
+    ELAPSED=$((ELAPSED + VERIFY_INTERVAL))
+  done
+  echo "Replicas after recovery: ${READY}/${DESIRED} ready"
+fi
 
 if [ "${READY}" = "${DESIRED}" ]; then
   echo "All replicas are ready. No action needed."
@@ -75,18 +120,35 @@ ACCESS_MODES=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RE
   -o jsonpath='{.spec.volumeClaimTemplates[0].spec.accessModes}' 2>/dev/null || echo "")
 VOLUME_MODE=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
   -o jsonpath='{.spec.volumeClaimTemplates[0].spec.volumeMode}' 2>/dev/null || echo "")
+DATASOURCE_REF=false
 DATASOURCE_KIND=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
   -o jsonpath='{.spec.volumeClaimTemplates[0].spec.dataSourceRef.kind}' 2>/dev/null || echo "")
 DATASOURCE_NAME=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
   -o jsonpath='{.spec.volumeClaimTemplates[0].spec.dataSourceRef.name}' 2>/dev/null || echo "")
-if [ -z "${DATASOURCE_KIND}" ] || [ -z "${DATASOURCE_NAME}" ]; then
+DATASOURCE_API_GROUP=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+  -o jsonpath='{.spec.volumeClaimTemplates[0].spec.dataSourceRef.apiGroup}' 2>/dev/null || echo "")
+DATASOURCE_NAMESPACE=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+  -o jsonpath='{.spec.volumeClaimTemplates[0].spec.dataSourceRef.namespace}' 2>/dev/null || echo "")
+if [ -n "${DATASOURCE_KIND}" ] && [ -n "${DATASOURCE_NAME}" ]; then
+  DATASOURCE_REF=true
+else
   DATASOURCE_KIND=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
     -o jsonpath='{.spec.volumeClaimTemplates[0].spec.dataSource.kind}' 2>/dev/null || echo "")
   DATASOURCE_NAME=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
     -o jsonpath='{.spec.volumeClaimTemplates[0].spec.dataSource.name}' 2>/dev/null || echo "")
+  DATASOURCE_API_GROUP=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+    -o jsonpath='{.spec.volumeClaimTemplates[0].spec.dataSource.apiGroup}' 2>/dev/null || echo "")
+  DATASOURCE_NAMESPACE=""
 fi
 if [ -z "${ACCESS_MODES}" ] || [ "${ACCESS_MODES}" = "[]" ]; then
   ACCESS_MODES='[ReadWriteOnce]'
+fi
+VCT_COUNT=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+  -o jsonpath='{range .spec.volumeClaimTemplates[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null \
+  | awk 'NF' | wc -l | tr -d ' ')
+if [ "${VCT_COUNT}" -gt 1 ]; then
+  echo "ERROR: StatefulSet ${TARGET_RESOURCE_NAME} has ${VCT_COUNT} volumeClaimTemplates; this workflow only supports a single template."
+  exit 1
 fi
 echo "VolumeClaimTemplate: name=${VCT_NAME}, size=${STORAGE_SIZE}, storageClass=${STORAGE_CLASS:-default}, volumeMode=${VOLUME_MODE:-Filesystem}"
 
@@ -140,6 +202,12 @@ case "${POD_INDEX}" in
     echo "ERROR: Cannot read an ordinal from PVC '${MISSING_PVC}' (suffix '${POD_INDEX}')."
     exit 1
     ;;
+  0|[1-9]*) ;;
+  *)
+    # Reject "07": it would name a pod (kv-store-07) that never exists.
+    echo "ERROR: PVC '${MISSING_PVC}' has a non-canonical ordinal '${POD_INDEX}' (leading zero)."
+    exit 1
+    ;;
 esac
 if [ "${POD_INDEX}" -ge "${DESIRED}" ]; then
   echo "ERROR: PVC '${MISSING_PVC}' has ordinal ${POD_INDEX}, outside the StatefulSet's 0..$((DESIRED - 1)) range."
@@ -171,7 +239,7 @@ create_pvc() {
   # The claim is recreated from the volumeClaimTemplate's fields that matter for
   # binding and mounting. A LabelSelector on the template is intentionally not
   # copied: it would pin the new claim to the old (dead) PV.
-  PVC_YAML="/tmp/pvc-${MISSING_PVC}.yaml"
+  PVC_YAML=$(mktemp 2>/dev/null || echo "/tmp/pvc-${MISSING_PVC}.yaml")
   {
     printf 'apiVersion: v1\nkind: PersistentVolumeClaim\n'
     printf 'metadata:\n  name: %s\n  namespace: %s\n  labels:\n    app: %s\n' \
@@ -186,7 +254,20 @@ create_pvc() {
     fi
     printf '  resources:\n    requests:\n      storage: %s\n' "${STORAGE_SIZE}"
     if [ -n "${DATASOURCE_KIND}" ] && [ -n "${DATASOURCE_NAME}" ]; then
-      printf '  dataSource:\n    kind: %s\n    name: %s\n' "${DATASOURCE_KIND}" "${DATASOURCE_NAME}"
+      if [ "${DATASOURCE_REF}" = "true" ]; then
+        printf '  dataSourceRef:\n    kind: %s\n    name: %s\n' "${DATASOURCE_KIND}" "${DATASOURCE_NAME}"
+        if [ -n "${DATASOURCE_API_GROUP}" ]; then
+          printf '    apiGroup: %s\n' "${DATASOURCE_API_GROUP}"
+        fi
+        if [ -n "${DATASOURCE_NAMESPACE}" ]; then
+          printf '    namespace: %s\n' "${DATASOURCE_NAMESPACE}"
+        fi
+      else
+        printf '  dataSource:\n    kind: %s\n    name: %s\n' "${DATASOURCE_KIND}" "${DATASOURCE_NAME}"
+        if [ -n "${DATASOURCE_API_GROUP}" ]; then
+          printf '    apiGroup: %s\n' "${DATASOURCE_API_GROUP}"
+        fi
+      fi
     fi
   } > "${PVC_YAML}"
   kubectl apply -f "${PVC_YAML}"
@@ -206,7 +287,9 @@ else
   if [ "${EXISTING_PHASE}" = "Pending" ]; then
     PVC_STORAGE_CLASS=$(kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
       -o jsonpath='{.spec.storageClassName}' 2>/dev/null || echo "")
-    if [ "${PVC_STORAGE_CLASS}" = "${STORAGE_CLASS}" ]; then
+    PVC_VOLUME_NAME=$(kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+      -o jsonpath='{.spec.volumeName}' 2>/dev/null || echo "")
+    if [ "${PVC_STORAGE_CLASS}" = "${STORAGE_CLASS}" ] && [ -z "${PVC_VOLUME_NAME}" ]; then
       echo "ERROR: PVC ${MISSING_PVC} already requests the volumeClaimTemplate's storage class '${STORAGE_CLASS:-<cluster default>}' and is still Pending; the StorageClass or its provisioner is unhealthy, not the claim. Fix the storage backend instead."
       exit 1
     fi
@@ -235,7 +318,12 @@ else
   }
   restore_on_exit() {
     if [ "${REPLICAS_RESTORED}" != "true" ]; then
-      if ! restore_replicas; then
+      if restore_replicas; then
+        # Replicas are back: the marker must not survive and later shrink a
+        # StatefulSet that someone else has since scaled up.
+        kubectl annotate statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+          "${PRE_SCALE_ANNOTATION}-" >/dev/null 2>&1 || true
+      else
         echo "ERROR: StatefulSet ${TARGET_RESOURCE_NAME} is left at ${POD_INDEX} replica(s); the ${PRE_SCALE_ANNOTATION} annotation keeps the original count (${ORIGINAL_REPLICAS}) for the next run, but manual scale to ${ORIGINAL_REPLICAS} may be needed." >&2
       fi
     fi
