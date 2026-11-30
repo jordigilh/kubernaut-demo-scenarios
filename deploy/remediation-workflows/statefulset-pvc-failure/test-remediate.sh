@@ -57,15 +57,10 @@ pvc_phase_of() {
 }
 
 ready_replicas() {
-  # Readiness follows the fixture, not the script's wishes: a 3rd replica only
-  # becomes ready once its PVC is Bound. A lag counter models the delay between
-  # the claim binding and the new pod becoming ready.
+  # Readiness follows the fixture: the StatefulSet is ready only when every
+  # ordinal below spec.replicas has a Bound claim. A lag counter models the
+  # delay between the claim binding and the pod becoming ready.
   replicas="$(cat "${STATE}/sts_replicas")"
-  if [ -f "$(pvc_file data-kv-store-2)" ]; then
-    phase="$(cat "$(pvc_file data-kv-store-2)")"
-  else
-    phase=""
-  fi
   if [ -n "${MOCK_READY_FORCE:-}" ]; then
     printf '%s' "${MOCK_READY_FORCE}"
     return
@@ -74,18 +69,25 @@ ready_replicas() {
     printf '%s' "${MOCK_READY_OVERRIDE}"
     return
   fi
-  if [ "${replicas}" -ge 3 ] && [ "${phase}" != "Bound" ]; then
-    replicas=$((replicas - 1))
-  fi
-  if [ -n "${MOCK_READY_LAG:-}" ] && [ "${phase}" = "Bound" ]; then
+  ready=0
+  i=0
+  while [ "${i}" -lt "${replicas}" ]; do
+    if [ -f "$(pvc_file "data-kv-store-${i}")" ] \
+      && [ "$(cat "$(pvc_file "data-kv-store-${i}")")" = "Bound" ]; then
+      ready=$((ready + 1))
+    fi
+    i=$((i + 1))
+  done
+  if [ -n "${MOCK_READY_LAG:-}" ] \
+    && [ "$(cat "$(pvc_file data-kv-store-2)" 2>/dev/null || true)" = "Bound" ]; then
     lag="$(cat "${STATE}/ready_lag" 2>/dev/null || printf '0')"
     if [ "${lag}" -gt 0 ]; then
       printf '%s' "$((lag - 1))" > "${STATE}/ready_lag"
-      printf '%s' "$((replicas - 1))"
+      printf '%s' "$((ready - 1))"
       return
     fi
   fi
-  printf '%s' "${replicas}"
+  printf '%s' "${ready}"
 }
 
 case "${cmd}" in
@@ -100,6 +102,12 @@ case "${cmd}" in
             ;;
           *volumeClaimTemplates\[\*\]*metadata.name*)
             printf '%s\n' ${MOCK_VCT_NAMES-data}
+            ;;
+          *persistentVolumeClaimRetentionPolicy.whenScaled*)
+            printf '%s' "${MOCK_RETENTION_POLICY:-}"
+            ;;
+          *volumeClaimTemplates\[0\].spec}*)
+            printf '%s' "${MOCK_VCT_SPEC_FIELDS:-map[accessModes:[ReadWriteOnce] resources:map[requests:map[storage:100Mi]]]}"
             ;;
           *readyReplicas*) ready_replicas ;;
           *spec.replicas*) cat "${STATE}/sts_replicas" ;;
@@ -193,12 +201,23 @@ case "${cmd}" in
     fi
     printf '%s' "${replicas}" > "${STATE}/sts_replicas"
     if [ "${replicas}" -le 2 ]; then
-      rm -f "${STATE}/pod_kv-store-2"
+      if [ -n "${MOCK_POD_STUCK_POLLS:-}" ]; then
+        # A terminating pod survives the scale-down until the wait polls expire.
+        : > "${STATE}/pod_polls"
+      else
+        rm -f "${STATE}/pod_kv-store-2"
+      fi
     fi
     exit 0
     ;;
   wait)
-    target="${1:-}"
+    # wait --for=delete pod/<name> ... -- the target follows the flag.
+    target=""
+    for arg in "$@"; do
+      case "${arg}" in
+        pod/*|pvc/*) target="${arg}" ;;
+      esac
+    done
     case "${target}" in
       pod/*)
         name="${target#pod/}"
@@ -219,24 +238,27 @@ case "${cmd}" in
   delete)
     res="${1:-}"
     shift || true
+    name=""
     case "${res}" in
-      pod/*)
+      pod/*|pvc/*) name="${res#*/}" ;;
+      pod|pvc) name="${1:-}" ;;
+    esac
+    kind="${res%%/*}"
+    case "${kind}" in
+      pod)
         if [ -n "${MOCK_POD_STUCK_POLLS:-}" ]; then
           : > "${STATE}/pod_polls"
         else
-          rm -f "${STATE}/pod_${res#pod/}"
+          rm -f "${STATE}/pod_${name}"
         fi
         ;;
-      pvc/*)
+      pvc)
         if [ -n "${MOCK_PVC_STUCK_POLLS:-}" ]; then
-          printf 'Pending' > "$(pvc_file "${res#pvc/}")"
+          printf 'Pending' > "$(pvc_file "${name}")"
           printf '0' > "${STATE}/pvc_polls"
         else
-          rm -f "$(pvc_file "${res#pvc/}")"
+          rm -f "$(pvc_file "${name}")"
         fi
-        ;;
-      pod|pvc)
-        rm -f "${STATE}/${res}_${1:-}"
         ;;
     esac
     exit 0
@@ -439,8 +461,9 @@ printf 'Pending' > "${state}/pvc_data-kv-store-0"
 printf 'broken-storage-class' > "${state}/pvc_sc_data-kv-store-0"
 printf 'Bound' > "${state}/pvc_data-kv-store-1"
 printf 'broken-storage-class' > "${state}/pvc_sc_data-kv-store-2"
-out="$(run_remediate "${state}" TARGET_PVC=data-kv-store-2 2>&1)" \
-  || fail "explicit TARGET_PVC case exited non-zero: ${out}"
+rc=0
+out="$(run_remediate "${state}" TARGET_PVC=data-kv-store-2 \
+  VERIFY_TIMEOUT=2 VERIFY_INTERVAL=1 2>&1)" || rc=$?
 case "${out}" in
   *"Missing PVC: data-kv-store-2"*) ;;
   *) fail "explicit TARGET_PVC was not used: ${out}" ;;
@@ -451,6 +474,13 @@ case "${out}" in
 esac
 [ "$(cat "${state}/pvc_data-kv-store-0")" = "Pending" ] \
   || fail "TARGET_PVC run modified the auto-detected sibling PVC"
+# The sibling is still unbound, so the run must NOT claim success -- and must
+# name the sibling rather than a bare warning.
+[ "${rc}" -ne 0 ] || fail "an unready StatefulSet was reported as success"
+case "${out}" in
+  *"Another claim of this StatefulSet is also not Bound: data-kv-store-0"*) ;;
+  *) fail "the still-unbound sibling was not named: ${out}" ;;
+esac
 
 # 6. Runner RBAC: a forbidden scale must fail loudly and not touch the PVC.
 state="${TMP_DIR}/forbidden-scale"
@@ -657,8 +687,9 @@ esac
 # 18. A stale marker must never shrink a StatefulSet someone else scaled up.
 state="${TMP_DIR}/stale-marker"
 seed_state "${state}" "Bound" 5
-printf 'Bound' > "${state}/pvc_data-kv-store-0"
-printf 'Bound' > "${state}/pvc_data-kv-store-1"
+for i in 0 1 2 3 4; do
+  printf 'Bound' > "${state}/pvc_data-kv-store-${i}"
+done
 printf '3' > "${state}/annotation_prescale"
 out="$(run_remediate "${state}" 2>&1)" || fail "stale-marker case exited non-zero: ${out}"
 case "${out}" in
@@ -888,23 +919,24 @@ case "${out}" in
   *) fail "the second unbound claim was not named: ${out}" ;;
 esac
 
-# 30. A claim that is absent while the cluster has no default StorageClass can
-#     never bind, so the run must refuse before creating it.
+# 30. An absent claim with no default StorageClass is still recreated, but
+#     classless (it may bind to a static PV), and the run says so.
 state="${TMP_DIR}/absent-no-default-sc"
 seed_state "${state}" "absent" 3
 printf 'Bound' > "${state}/pvc_data-kv-store-0"
 printf 'Bound' > "${state}/pvc_data-kv-store-1"
-rc=0
-out="$(run_remediate "${state}" MOCK_STORAGE_CLASS='' 2>&1)" || rc=$?
-[ "${rc}" -ne 0 ] || fail "an unbindable replacement claim was created"
+out="$(run_remediate "${state}" MOCK_STORAGE_CLASS='' 2>&1)" \
+  || fail "an absent claim with no default class failed the run: ${out}"
 case "${out}" in
-  *"no default StorageClass"*) ;;
-  *) fail "absent-claim no-default case was not diagnosed: ${out}" ;;
+  *"matching static PersistentVolume"*) ;;
+  *) fail "the classless warning was not reported: ${out}" ;;
 esac
-[ -z "$(line_of "${state}/actions.log" "kubectl apply")" ] \
-  || fail "a claim was created although it could never bind"
-[ -z "$(line_of "${state}/actions.log" "kubectl scale")" ] \
-  || fail "the StatefulSet was scaled although no claim could bind"
+case "${out}" in
+  *"SUCCESS"*) ;;
+  *) fail "the absent claim was not recreated: ${out}" ;;
+esac
+[ "$(cat "${state}/applied_has_sc_key")" = "no" ] \
+  || fail "a classless replacement emitted a storageClassName key"
 
 # 31. A claim that is Terminating for a few polls still gets replaced once it is
 #     gone, rather than being applied over.
@@ -922,6 +954,11 @@ case "${out}" in
 esac
 grep -q '^apply create$' "${state}/actions.log" \
   || fail "the replacement was applied over a still-present claim"
+# The delay must have been exercised: at least two existence polls.
+polls=$(awk '/kubectl get pvc data-kv-store-2/ && !/jsonpath/ {c++} END {print c+0}' "${state}/actions.log")
+[ "${polls}" -ge 2 ] || fail "the Terminating claim was not polled (folded: ${polls})"
+grep -q 'kubectl delete pvc data-kv-store-2' "${state}/actions.log" \
+  || fail "the delete used an unexpected argument form"
 
 # 32. A garbage grace value falls back to the documented default instead of 0.
 state="${TMP_DIR}/bad-grace"
@@ -955,6 +992,59 @@ case "${out}" in
 esac
 grep -q 'delete pod kv-store-2' "${state}/actions.log" \
   || fail "a Bound claim with a stuck pod was not rescheduled"
+
+# 35. whenScaled=Delete makes the scale-down destructive for higher ordinals.
+state="${TMP_DIR}/retention-delete"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'broken-storage-class' > "${state}/pvc_sc_data-kv-store-2"
+rc=0
+out="$(run_remediate "${state}" MOCK_RETENTION_POLICY=Delete 2>&1)" || rc=$?
+[ "${rc}" -ne 0 ] || fail "a destructive retention policy was ignored"
+case "${out}" in
+  *"whenScaled=Delete"*) ;;
+  *) fail "the retention-policy refusal was not reported: ${out}" ;;
+esac
+[ -z "$(line_of "${state}/actions.log" "kubectl scale")" ] \
+  || fail "the StatefulSet was scaled with whenScaled=Delete"
+[ -z "$(line_of "${state}/actions.log" "kubectl annotate")" ] \
+  || fail "the pre-scale marker was written although scaling was refused"
+
+# 36. A claim that binds between validation and the delete must be kept.
+state="${TMP_DIR}/binds-before-delete"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'broken-storage-class' > "${state}/pvc_sc_data-kv-store-2"
+out="$(run_remediate "${state}" MOCK_BIND_AFTER_POLLS=2 2>&1)" \
+  || fail "a claim that bound before the delete failed the run: ${out}"
+case "${out}" in
+  *"bound since validation"*) ;;
+  *) fail "the late-binding claim was not detected: ${out}" ;;
+esac
+case "${out}" in
+  *"Deleting broken PVC"*) fail "a claim that bound was deleted anyway: ${out}" ;;
+esac
+case "${out}" in
+  *"SUCCESS"*) ;;
+  *) fail "the run did not converge after the claim bound: ${out}" ;;
+esac
+
+# 37. An explicit empty storageClassName (classless/static-PV template) is
+#     reproduced verbatim instead of being replaced by the cluster default.
+state="${TMP_DIR}/explicit-empty-sc"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'broken-storage-class' > "${state}/pvc_sc_data-kv-store-2"
+out="$(run_remediate "${state}" MOCK_STORAGE_CLASS='' MOCK_DEFAULT_SC=standard \
+  MOCK_VCT_SPEC_FIELDS='map[accessModes:[ReadWriteOnce] resources:map[requests:map[storage:100Mi]] storageClassName:]' 2>&1)" \
+  || fail "an explicit empty storageClassName failed the run: ${out}"
+[ "$(cat "${state}/applied_has_sc_key")" = "yes" ] \
+  || fail "an explicit empty storageClassName was dropped from the replacement"
+[ -z "$(cat "${state}/applied_storage_class")" ] \
+  || fail "an explicit empty storageClassName was replaced by the cluster default"
 
 # 28. Readiness that flips during the final interval must not be missed.
 state="${TMP_DIR}/flip-at-deadline"

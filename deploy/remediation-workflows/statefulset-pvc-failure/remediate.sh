@@ -71,13 +71,18 @@ if [ -n "${PRE_SCALE_REPLICAS}" ]; then
         -o jsonpath='{.spec.replicas}' 2>/dev/null || echo "0")
       if [ "${CURRENT_REPLICAS}" -lt "${PRE_SCALE_REPLICAS}" ]; then
         echo "Found interrupted-run marker: ${PRE_SCALE_ANNOTATION}=${PRE_SCALE_REPLICAS}. Restoring replicas..."
+        # --current-replicas makes the update conditional, so a concurrent HPA
+        # or operator change fails this call instead of being overwritten.
         kubectl scale statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
-          --replicas="${PRE_SCALE_REPLICAS}"
+          --current-replicas="${CURRENT_REPLICAS}" --replicas="${PRE_SCALE_REPLICAS}"
         RECOVERED=true
       else
         # Someone scaled the StatefulSet past the recorded count (HPA, operator,
-        # human). Never shrink it back just because a stale marker says so.
+        # human). Never shrink it back just because a stale marker says so --
+        # but the run is still finishing an interrupted repair, so its readiness
+        # must be waited for below.
         echo "Found stale interrupted-run marker (${PRE_SCALE_REPLICAS}) but spec.replicas is already ${CURRENT_REPLICAS}; leaving replicas unchanged."
+        RECOVERED=true
       fi
       kubectl annotate statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
         "${PRE_SCALE_ANNOTATION}-" >/dev/null
@@ -98,6 +103,17 @@ fi
 
 STORAGE_CLASS=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
   -o jsonpath='{.spec.volumeClaimTemplates[0].spec.storageClassName}' 2>/dev/null || echo "")
+# jsonpath returns "" for both an omitted field and an explicit `""`. The two are
+# not equivalent: an explicit "" requests classless storage (static PVs) and must
+# be reproduced as-is, while an omitted field means "whatever the cluster
+# default is". The template's spec map is the only portable way to tell them
+# apart without extra tooling.
+VCT_SPEC_FIELDS=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+  -o jsonpath='{.spec.volumeClaimTemplates[0].spec}' 2>/dev/null || echo "")
+STORAGE_CLASS_DECLARED=false
+case "${VCT_SPEC_FIELDS}" in
+  *storageClassName*) STORAGE_CLASS_DECLARED=true ;;
+esac
 STORAGE_SIZE=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
   -o jsonpath='{.spec.volumeClaimTemplates[0].spec.resources.requests.storage}')
 VCT_NAME=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
@@ -142,7 +158,7 @@ fi
 DEFAULT_STORAGE_CLASS=""
 DEFAULT_SC_COUNT=0
 SC_READABLE=true
-if [ -z "${STORAGE_CLASS}" ]; then
+if [ "${STORAGE_CLASS_DECLARED}" = "false" ]; then
   if DEFAULT_SC_TABLE=$(kubectl get storageclass -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.annotations.storageclass\.kubernetes\.io/is-default-class}{" "}{.metadata.annotations.storageclass\.beta\.kubernetes\.io/is-default-class}{"\n"}{end}' 2>/dev/null); then
     DEFAULT_SC_COUNT=$(printf '%s\n' "${DEFAULT_SC_TABLE}" | awk '$2 == "true" || $3 == "true"' | wc -l | tr -d ' ')
     if [ "${DEFAULT_SC_COUNT}" -eq 1 ]; then
@@ -278,7 +294,10 @@ create_pvc() {
     if [ -n "${VOLUME_MODE}" ]; then
       printf '  volumeMode: %s\n' "${VOLUME_MODE}"
     fi
-    if [ -n "${STORAGE_CLASS}" ]; then
+    if [ "${STORAGE_CLASS_DECLARED}" = "true" ]; then
+      # Reproduce the template exactly, including an explicit "" (classless).
+      printf '  storageClassName: %s\n' "${STORAGE_CLASS}"
+    elif [ -n "${STORAGE_CLASS}" ]; then
       printf '  storageClassName: %s\n' "${STORAGE_CLASS}"
     fi
     printf '  resources:\n    requests:\n      storage: %s\n' "${STORAGE_SIZE}"
@@ -307,16 +326,15 @@ create_pvc() {
 }
 
 # The class a replacement claim would get must be knowable before anything is
-# created: an absent claim has no class of its own, so both refusals apply to the
+# created: an absent claim has no class of its own, so both checks apply to the
 # absent case as well as to a Pending one.
-if [ "${EXISTING_PHASE}" != "Bound" ] && [ -z "${STORAGE_CLASS}" ] && [ "${SC_READABLE}" = "true" ]; then
+if [ "${EXISTING_PHASE}" != "Bound" ] && [ "${STORAGE_CLASS_DECLARED}" = "false" ] && [ "${SC_READABLE}" = "true" ]; then
   if [ "${DEFAULT_SC_COUNT}" -gt 1 ]; then
     echo "ERROR: ${DEFAULT_SC_COUNT} StorageClasses are marked default, so the claim's effective class cannot be determined. Set storageClassName on the volumeClaimTemplate or fix the cluster default before rerunning."
     exit 1
   fi
   if [ -z "${EFFECTIVE_STORAGE_CLASS}" ]; then
-    echo "ERROR: The volumeClaimTemplate declares no storageClassName and the cluster has no default StorageClass, so a claim created here can never bind. Create a default StorageClass or set storageClassName on the volumeClaimTemplate."
-    exit 1
+    echo "WARNING: The volumeClaimTemplate declares no storageClassName and the cluster has no default StorageClass. The replacement claim will be classless, so it can only bind to a matching static PersistentVolume."
   fi
 fi
 
@@ -357,6 +375,16 @@ else
   # StatefulSet controller cannot recreate the pod (and hold the PVC protection
   # finalizer) while the broken PVC is being replaced.
   echo "PVC ${MISSING_PVC} is ${EXISTING_PHASE:-absent} (not Bound). Replacing it with a healthy PVC."
+
+  # Scaling down is how the controller is kept from re-creating the pod on the
+  # broken claim, but with whenScaled=Delete it also deletes the claims of the
+  # higher ordinals -- which are healthy. Refuse rather than destroy data.
+  RETENTION_POLICY=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+    -o jsonpath='{.spec.persistentVolumeClaimRetentionPolicy.whenScaled}' 2>/dev/null || echo "")
+  if [ "${RETENTION_POLICY}" = "Delete" ]; then
+    echo "ERROR: StatefulSet ${TARGET_RESOURCE_NAME} has persistentVolumeClaimRetentionPolicy.whenScaled=Delete, so scaling down to release ${STUCK_POD} would delete the claims of higher ordinals. Refusing to scale; change the retention policy or repair the claim manually."
+    exit 1
+  fi
 
   ORIGINAL_REPLICAS="${DESIRED}"
   REPLICAS_RESTORED=false
@@ -404,7 +432,19 @@ else
   kubectl wait --for=delete "pod/${STUCK_POD}" -n "${TARGET_RESOURCE_NAMESPACE}" \
     --timeout=60s 2>/dev/null || true
 
+  # The phase read in validation can be stale: a claim that was Pending can bind
+  # while the pod is being released. Deleting a freshly Bound claim would destroy
+  # a healthy volume, so re-read right before acting.
+  REPLACE_CLAIM=true
   if [ -n "${EXISTING_PHASE}" ]; then
+    EXISTING_PHASE=$(pvc_phase)
+    if [ "${EXISTING_PHASE}" = "Bound" ]; then
+      echo "PVC ${MISSING_PVC} bound since validation; keeping it and only rescheduling the pod."
+      REPLACE_CLAIM=false
+    fi
+  fi
+
+  if [ "${REPLACE_CLAIM}" = "true" ] && [ -n "${EXISTING_PHASE}" ]; then
     echo "Deleting broken PVC ${MISSING_PVC}..."
     kubectl delete pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
       --wait=true --timeout=60s 2>/dev/null || true
@@ -420,7 +460,9 @@ else
     echo "PVC ${MISSING_PVC} deleted."
   fi
 
-  create_pvc
+  if [ "${REPLACE_CLAIM}" = "true" ]; then
+    create_pvc
+  fi
 
   if restore_replicas; then
     kubectl annotate statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \

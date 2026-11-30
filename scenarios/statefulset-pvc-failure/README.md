@@ -81,10 +81,18 @@ It refuses, with an explicit reason, instead of guessing:
   bound after `PVC_BINDING_GRACE` seconds (default 10) — the message points at
   the provisioner, the claim's events and pod schedulability, because a
   `WaitForFirstConsumer` claim only binds once its pod is scheduled;
-- a cluster with more than one default StorageClass, or with no default while the
-  claim requests none (it could never bind);
+- a cluster with more than one default StorageClass (the effective class is
+  unknowable);
+- a StatefulSet with `persistentVolumeClaimRetentionPolicy.whenScaled: Delete`,
+  because scaling down to release a stuck ordinal would delete the claims of the
+  higher — healthy — ordinals;
 - a StatefulSet with anything other than exactly one `volumeClaimTemplate`, or a
   PVC name that does not follow `<template>-<statefulset>-<ordinal>`.
+
+When the template declares no `storageClassName` and the cluster has no default,
+the replacement claim is created classless with a warning: it binds only to a
+matching static `PersistentVolume`. An explicit `storageClassName: ""` on the
+template is reproduced verbatim rather than replaced by the cluster default.
 
 `VERIFY_TIMEOUT`, `VERIFY_INTERVAL` and `PVC_BINDING_GRACE` are internal knobs of
 the script; the workflow parameters are only the target resource ones.
