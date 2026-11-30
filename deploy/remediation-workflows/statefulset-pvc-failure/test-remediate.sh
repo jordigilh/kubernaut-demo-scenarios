@@ -9,6 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REMEDIATE="${SCRIPT_DIR}/remediate.sh"
+WORKFLOW="${SCRIPT_DIR}/statefulset-pvc-failure.yaml"
 TMP_DIR="$(mktemp -d)"
 MOCK_BIN="${TMP_DIR}/bin"
 mkdir -p "${MOCK_BIN}"
@@ -61,12 +62,20 @@ case "${cmd}" in
     exit 0
     ;;
   scale)
+    if [ "${MOCK_FORBID_SCALE:-false}" = "true" ]; then
+      printf '%s\n' 'Error from server (Forbidden): statefulsets.apps "kv-store" is forbidden: User "system:serviceaccount:kubernaut-workflows:fix-statefulset-pvc-v1-runner" cannot update resource "statefulsets/scale" in API group "apps"' >&2
+      exit 1
+    fi
     replicas="${MOCK_STS_REPLICAS:-3}"
     for arg in "$@"; do
       case "${arg}" in
         --replicas=*) replicas="${arg#--replicas=}" ;;
       esac
     done
+    if [ "${replicas}" = "${MOCK_FAIL_RESTORE_TO:-}" ]; then
+      printf '%s\n' 'error: unable to scale: the server is currently unable to handle the request' >&2
+      exit 1
+    fi
     printf '%s' "${replicas}" > "${STATE}/sts_replicas"
     if [ "${replicas}" -ge 3 ]; then
       printf '3' > "${STATE}/sts_ready"
@@ -213,7 +222,43 @@ case "${out}" in
   *) fail "explicit TARGET_PVC was not used: ${out}" ;;
 esac
 
-# 5. Contract guards for the reporter-facing fix.
+# 5. Runner RBAC must allow the scale subresource: kubectl scale authorizes
+#    statefulsets/scale separately from statefulsets.
+state="${TMP_DIR}/forbidden-scale"
+seed_state "${state}" "Pending" 2
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+rc=0
+out="$(run_remediate "${state}" MOCK_FORBID_SCALE=true 2>&1)" || rc=$?
+[ "${rc}" -ne 0 ] || fail "forbidden scale did not fail the job"
+case "${out}" in
+  *Forbidden*) ;;
+  *) fail "forbidden scale error was not surfaced: ${out}" ;;
+esac
+case "${out}" in
+  *"manual scale to 3 required"*) ;;
+  *) fail "a failed restore did not escalate for manual action: ${out}" ;;
+esac
+
+# 6. A failing restore must fail the script and say so, not exit 0 with the
+#    workload still scaled down.
+state="${TMP_DIR}/restore-fails"
+seed_state "${state}" "Pending" 2
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+rc=0
+out="$(run_remediate "${state}" MOCK_FAIL_RESTORE_TO=3 2>&1)" || rc=$?
+[ "${rc}" -ne 0 ] || fail "a failed replica restore exited 0"
+case "${out}" in
+  *"Could not restore StatefulSet"*) ;;
+  *) fail "failed restore was not reported: ${out}" ;;
+esac
+case "${out}" in
+  *"manual scale to 3 required"*) ;;
+  *) fail "failed restore did not escalate for manual action: ${out}" ;;
+esac
+
+# 7. Contract guards for the reporter-facing fix.
 grep -Fq 'PVC_PHASE' "${REMEDIATE}" || fail "Phase 1 no longer reads .status.phase"
 grep -Fq '"${PVC_PHASE}" != "Bound"' "${REMEDIATE}" \
   || fail "Phase 1 no longer accepts non-Bound PVCs"
@@ -221,5 +266,7 @@ grep -Fq 'All replicas are ready. No action needed.' "${REMEDIATE}" \
   || fail "healthy early-exit guard was removed"
 grep -Fq 'TARGET_RESOURCE_KIND:-}" = "PersistentVolumeClaim"' "${REMEDIATE}" \
   || fail "PVC-target branch was removed"
+grep -Fq 'statefulsets/scale' "${WORKFLOW}" \
+  || fail "runner ClusterRole does not grant the scale subresource"
 
 echo "PASS: fix-statefulset-pvc-v1 selects non-Bound PVCs and replaces them deterministically"

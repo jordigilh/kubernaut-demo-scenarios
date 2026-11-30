@@ -139,12 +139,35 @@ elif [ -n "${POD_INDEX}" ]; then
   echo "PVC ${MISSING_PVC} is ${EXISTING_PHASE:-absent} (not Bound). Replacing it with a healthy PVC."
   ORIGINAL_REPLICAS=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
     -o jsonpath='{.spec.replicas}' 2>/dev/null || echo "${DESIRED}")
+  REPLICAS_RESTORED=false
+  # The restore must never be silently lost: a failed restore leaves the
+  # workload scaled down, and a later invocation would read the reduced count as
+  # healthy. Retry a few times, and keep the EXIT trap armed until it succeeds.
   restore_replicas() {
-    kubectl scale statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
-      --replicas="${ORIGINAL_REPLICAS}" >/dev/null 2>&1 || true
+    ATTEMPT=1
+    while [ "${ATTEMPT}" -le 3 ]; do
+      if kubectl scale statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+        --replicas="${ORIGINAL_REPLICAS}" >/dev/null 2>&1; then
+        REPLICAS_RESTORED=true
+        return 0
+      fi
+      echo "WARNING: Failed to restore StatefulSet replicas (attempt ${ATTEMPT}/3)." >&2
+      ATTEMPT=$((ATTEMPT + 1))
+      if [ "${ATTEMPT}" -le 3 ]; then
+        sleep 2
+      fi
+    done
+    return 1
   }
-  trap restore_replicas EXIT
-  trap 'restore_replicas; exit 1' INT TERM
+  restore_on_exit() {
+    if [ "${REPLICAS_RESTORED}" != "true" ]; then
+      if ! restore_replicas; then
+        echo "ERROR: StatefulSet ${TARGET_RESOURCE_NAME} is left at ${POD_INDEX} replica(s); manual scale to ${ORIGINAL_REPLICAS} required." >&2
+      fi
+    fi
+  }
+  trap restore_on_exit EXIT
+  trap 'exit 1' INT TERM
 
   echo "Scaling StatefulSet to ${POD_INDEX} replica(s) to release ${STUCK_POD}..."
   kubectl scale statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
@@ -170,8 +193,12 @@ elif [ -n "${POD_INDEX}" ]; then
 
   create_pvc
 
-  restore_replicas
-  trap - EXIT INT TERM
+  if restore_replicas; then
+    trap - EXIT INT TERM
+  else
+    echo "ERROR: Could not restore StatefulSet ${TARGET_RESOURCE_NAME} to ${ORIGINAL_REPLICAS} replica(s); the EXIT trap will retry once more." >&2
+    exit 1
+  fi
 else
   # No ordinal in the PVC name (explicit TARGET_PVC): keep the generic path.
   echo "PVC ${MISSING_PVC} exists but is ${EXISTING_PHASE:-absent} (not Bound)."
