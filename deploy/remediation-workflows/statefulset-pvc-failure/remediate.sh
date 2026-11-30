@@ -295,8 +295,14 @@ create_pvc() {
       printf '  volumeMode: %s\n' "${VOLUME_MODE}"
     fi
     if [ "${STORAGE_CLASS_DECLARED}" = "true" ]; then
-      # Reproduce the template exactly, including an explicit "" (classless).
-      printf '  storageClassName: %s\n' "${STORAGE_CLASS}"
+      # Reproduce the template exactly. An explicit "" must be quoted: a bare
+      # `storageClassName:` is YAML null, which admission reads as "unset" and
+      # replaces with the cluster default -- the opposite of classless.
+      if [ -n "${STORAGE_CLASS}" ]; then
+        printf '  storageClassName: %s\n' "${STORAGE_CLASS}"
+      else
+        printf '  storageClassName: ""\n'
+      fi
     elif [ -n "${STORAGE_CLASS}" ]; then
       printf '  storageClassName: %s\n' "${STORAGE_CLASS}"
     fi
@@ -378,9 +384,13 @@ else
 
   # Scaling down is how the controller is kept from re-creating the pod on the
   # broken claim, but with whenScaled=Delete it also deletes the claims of the
-  # higher ordinals -- which are healthy. Refuse rather than destroy data.
-  RETENTION_POLICY=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
-    -o jsonpath='{.spec.persistentVolumeClaimRetentionPolicy.whenScaled}' 2>/dev/null || echo "")
+  # higher ordinals -- which are healthy. Refuse rather than destroy data, and
+  # treat a failed read as unknown rather than as "no policy".
+  if ! RETENTION_POLICY=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+      -o jsonpath='{.spec.persistentVolumeClaimRetentionPolicy.whenScaled}' 2>/dev/null); then
+    echo "ERROR: Cannot read spec.persistentVolumeClaimRetentionPolicy from StatefulSet ${TARGET_RESOURCE_NAME}, so it is unknown whether scaling down would delete the claims of higher ordinals. Refusing to scale."
+    exit 1
+  fi
   if [ "${RETENTION_POLICY}" = "Delete" ]; then
     echo "ERROR: StatefulSet ${TARGET_RESOURCE_NAME} has persistentVolumeClaimRetentionPolicy.whenScaled=Delete, so scaling down to release ${STUCK_POD} would delete the claims of higher ordinals. Refusing to scale; change the retention policy or repair the claim manually."
     exit 1

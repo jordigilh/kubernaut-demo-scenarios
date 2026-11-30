@@ -104,6 +104,10 @@ case "${cmd}" in
             printf '%s\n' ${MOCK_VCT_NAMES-data}
             ;;
           *persistentVolumeClaimRetentionPolicy.whenScaled*)
+            if [ "${MOCK_RETENTION_READ_FAIL:-false}" = "true" ]; then
+              printf '%s\n' 'Error from server: etcdserver: request timed out' >&2
+              exit 1
+            fi
             printf '%s' "${MOCK_RETENTION_POLICY:-}"
             ;;
           *volumeClaimTemplates\[0\].spec}*)
@@ -282,6 +286,9 @@ case "${cmd}" in
       printf 'apply create\n' >> "${STATE}/actions.log"
     fi
     awk '/storageClassName:/ {print $2; exit}' "${file}" > "${STATE}/applied_storage_class"
+    # Keep the raw line so tests can tell YAML null (`storageClassName:`) from an
+    # empty string (`storageClassName: ""`).
+    awk '/^  storageClassName:/ {print; exit}' "${file}" > "${STATE}/applied_sc_line"
     if grep -q '^  storageClassName:' "${file}"; then
       printf 'yes' > "${STATE}/applied_has_sc_key"
     else
@@ -1043,8 +1050,27 @@ out="$(run_remediate "${state}" MOCK_STORAGE_CLASS='' MOCK_DEFAULT_SC=standard \
   || fail "an explicit empty storageClassName failed the run: ${out}"
 [ "$(cat "${state}/applied_has_sc_key")" = "yes" ] \
   || fail "an explicit empty storageClassName was dropped from the replacement"
-[ -z "$(cat "${state}/applied_storage_class")" ] \
-  || fail "an explicit empty storageClassName was replaced by the cluster default"
+[ "$(cat "${state}/applied_sc_line")" = '  storageClassName: ""' ] \
+  || fail "an explicit empty storageClassName was not rendered as a quoted empty string: '$(cat "${state}/applied_sc_line")'"
+[ "$(cat "${state}/applied_storage_class")" = '""' ] \
+  || fail "an explicit empty storageClassName was replaced by the cluster default: '$(cat "${state}/applied_storage_class")'"
+
+# 38. A failed retention-policy read must abort before scaling: "unknown" is not
+#     "no policy".
+state="${TMP_DIR}/retention-unreadable"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'broken-storage-class' > "${state}/pvc_sc_data-kv-store-2"
+rc=0
+out="$(run_remediate "${state}" MOCK_RETENTION_READ_FAIL=true 2>&1)" || rc=$?
+[ "${rc}" -ne 0 ] || fail "an unreadable retention policy was treated as Retain"
+case "${out}" in
+  *"retentionPolicy"*"Refusing to scale"*|*"Refusing to scale"*) ;;
+  *) fail "the unreadable-policy refusal was not reported: ${out}" ;;
+esac
+[ -z "$(line_of "${state}/actions.log" "kubectl scale")" ] \
+  || fail "the StatefulSet was scaled although the retention policy was unknown"
 
 # 28. Readiness that flips during the final interval must not be missed.
 state="${TMP_DIR}/flip-at-deadline"
