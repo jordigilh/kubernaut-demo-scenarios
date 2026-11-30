@@ -105,11 +105,13 @@ scoped permissions (created automatically when workflows are seeded via
 | apps | statefulsets/scale | get, update, patch |
 | core | persistentvolumeclaims | get, list, watch, create, patch, delete |
 | core | pods | get, list, watch, delete |
+| storage.k8s.io | storageclasses | get, list |
 
 `statefulsets/scale` is required because `kubectl scale` authorizes the scale
-subresource separately, and `patch` on `statefulsets` is used for the
+subresource separately, `patch` on `statefulsets` is used for the
 `kubernaut.ai/pre-scale-replicas` marker that lets an interrupted run restore the
-replica count.
+replica count, and `storageclasses` is read only when the template declares no
+storage class (to compare a Pending claim against the cluster default).
 
 ## Running the Scenario
 

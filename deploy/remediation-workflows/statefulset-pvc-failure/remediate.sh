@@ -24,7 +24,7 @@ if [ "${TARGET_RESOURCE_KIND:-}" = "PersistentVolumeClaim" ]; then
   STS_NAME=$(kubectl get statefulset -n "${TARGET_RESOURCE_NAMESPACE:-}" -A -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null \
     | while read -r sts; do
         echo "${TARGET_RESOURCE_NAME}" | grep -q ".*-${sts}-[0-9]*$" && echo "$sts" && break
-      done)
+      done || true)
   if [ -n "${STS_NAME}" ]; then
     echo "Resolved StatefulSet: ${STS_NAME}"
     TARGET_RESOURCE_NAME="${STS_NAME}"
@@ -87,24 +87,6 @@ DESIRED=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURC
   -o jsonpath='{.spec.replicas}')
 echo "Replicas: ${READY}/${DESIRED} ready"
 
-if [ "${RECOVERED}" = "true" ] && [ "${READY}" != "${DESIRED}" ]; then
-  # A scale-up is asynchronous: wait for it before deciding the run has nothing
-  # to do, otherwise a recovery that already repaired the PVC would fall through
-  # to "All PVCs are Bound" and fail.
-  echo "Waiting for the recovered StatefulSet to become ready (up to ${VERIFY_TIMEOUT}s)..."
-  ELAPSED=0
-  while [ "${ELAPSED}" -lt "${VERIFY_TIMEOUT}" ]; do
-    READY=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
-      -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
-    if [ "${READY}" = "${DESIRED}" ]; then
-      break
-    fi
-    sleep "${VERIFY_INTERVAL}"
-    ELAPSED=$((ELAPSED + VERIFY_INTERVAL))
-  done
-  echo "Replicas after recovery: ${READY}/${DESIRED} ready"
-fi
-
 if [ "${READY}" = "${DESIRED}" ]; then
   echo "All replicas are ready. No action needed."
   exit 0
@@ -146,11 +128,16 @@ fi
 VCT_COUNT=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
   -o jsonpath='{range .spec.volumeClaimTemplates[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null \
   | awk 'NF' | wc -l | tr -d ' ')
-if [ "${VCT_COUNT}" -gt 1 ]; then
-  echo "ERROR: StatefulSet ${TARGET_RESOURCE_NAME} has ${VCT_COUNT} volumeClaimTemplates; this workflow only supports a single template."
+if [ "${VCT_COUNT}" -ne 1 ]; then
+  echo "ERROR: StatefulSet ${TARGET_RESOURCE_NAME} has ${VCT_COUNT} volumeClaimTemplates; exactly one template is supported."
   exit 1
 fi
-echo "VolumeClaimTemplate: name=${VCT_NAME}, size=${STORAGE_SIZE}, storageClass=${STORAGE_CLASS:-default}, volumeMode=${VOLUME_MODE:-Filesystem}"
+# With no storage class on the template, admission assigns the cluster default,
+# so that is what a Pending claim must be compared against.
+DEFAULT_STORAGE_CLASS=$(kubectl get storageclass -o jsonpath='{range .items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")]}{.metadata.name}{"\n"}{end}' 2>/dev/null || echo "")
+DEFAULT_STORAGE_CLASS=$(printf '%s\n' "${DEFAULT_STORAGE_CLASS}" | awk 'NF {print; exit}')
+EFFECTIVE_STORAGE_CLASS="${STORAGE_CLASS:-${DEFAULT_STORAGE_CLASS}}"
+echo "VolumeClaimTemplate: name=${VCT_NAME}, size=${STORAGE_SIZE}, storageClass=${EFFECTIVE_STORAGE_CLASS:-<none>}, volumeMode=${VOLUME_MODE:-Filesystem}"
 
 PENDING_PODS=$(kubectl get pods -n "${TARGET_RESOURCE_NAMESPACE}" -l "app=${TARGET_RESOURCE_NAME}" \
   --field-selector=status.phase=Pending -o name 2>/dev/null || echo "")
@@ -182,6 +169,28 @@ else
 fi
 
 if [ -z "${MISSING_PVC:-}" ]; then
+  if [ "${RECOVERED}" = "true" ]; then
+    # The previous run was killed after repairing the claim but before restoring
+    # replicas. A scale-up is asynchronous, so wait for it instead of walking
+    # into the "nothing to repair" path.
+    echo "Waiting for the recovered StatefulSet to become ready (up to ${VERIFY_TIMEOUT}s)..."
+    ELAPSED=0
+    while [ "${ELAPSED}" -lt "${VERIFY_TIMEOUT}" ]; do
+      READY=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+        -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
+      if [ "${READY}" = "${DESIRED}" ]; then
+        break
+      fi
+      sleep "${VERIFY_INTERVAL}"
+      ELAPSED=$((ELAPSED + VERIFY_INTERVAL))
+    done
+    if [ "${READY}" = "${DESIRED}" ]; then
+      echo "All replicas are ready. No action needed."
+      exit 0
+    fi
+    echo "ERROR: Recovery restored ${DESIRED} replica(s), but only ${READY} are ready after ${VERIFY_TIMEOUT}s. All PVCs are Bound, so the claim repair already completed; investigate the pod (events, image, application logs) instead of rerunning this workflow."
+    exit 1
+  fi
   echo "ERROR: All PVCs are Bound; no unbound PVC to repair (issue may be different than expected)"
   exit 1
 fi
@@ -270,7 +279,10 @@ create_pvc() {
       fi
     fi
   } > "${PVC_YAML}"
-  kubectl apply -f "${PVC_YAML}"
+  if ! kubectl apply -f "${PVC_YAML}"; then
+    rm -f "${PVC_YAML}"
+    exit 1
+  fi
   rm -f "${PVC_YAML}"
 }
 
@@ -289,8 +301,8 @@ else
       -o jsonpath='{.spec.storageClassName}' 2>/dev/null || echo "")
     PVC_VOLUME_NAME=$(kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
       -o jsonpath='{.spec.volumeName}' 2>/dev/null || echo "")
-    if [ "${PVC_STORAGE_CLASS}" = "${STORAGE_CLASS}" ] && [ -z "${PVC_VOLUME_NAME}" ]; then
-      echo "ERROR: PVC ${MISSING_PVC} already requests the volumeClaimTemplate's storage class '${STORAGE_CLASS:-<cluster default>}' and is still Pending; the StorageClass or its provisioner is unhealthy, not the claim. Fix the storage backend instead."
+    if [ "${PVC_STORAGE_CLASS}" = "${EFFECTIVE_STORAGE_CLASS}" ] && [ -z "${PVC_VOLUME_NAME}" ]; then
+      echo "ERROR: PVC ${MISSING_PVC} already requests the volumeClaimTemplate's storage class '${EFFECTIVE_STORAGE_CLASS:-<none>}' and is still Pending; the StorageClass or its provisioner is unhealthy, not the claim. Fix the storage backend instead."
       exit 1
     fi
   fi

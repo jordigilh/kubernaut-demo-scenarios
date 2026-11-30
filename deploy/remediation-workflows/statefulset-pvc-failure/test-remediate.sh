@@ -34,21 +34,21 @@ pvc_phase_of() {
 ready_replicas() {
   # Readiness follows the fixture, not the script's wishes: a 3rd replica only
   # becomes ready once its PVC is Bound. A lag counter models the delay between
-  # a scale-up and the new pod becoming ready.
+  # the claim binding and the new pod becoming ready.
   replicas="$(cat "${STATE}/sts_replicas")"
+  phase="$(pvc_phase_of data-kv-store-2)"
   if [ -n "${MOCK_READY_OVERRIDE:-}" ] && [ -f "${STATE}/applied" ]; then
     printf '%s' "${MOCK_READY_OVERRIDE}"
     return
   fi
-  if [ "${replicas}" -ge 3 ] && [ "$(pvc_phase_of data-kv-store-2)" != "Bound" ]; then
+  if [ "${replicas}" -ge 3 ] && [ "${phase}" != "Bound" ]; then
     replicas=$((replicas - 1))
   fi
-  if [ -n "${MOCK_READY_LAG:-}" ]; then
+  if [ -n "${MOCK_READY_LAG:-}" ] && [ "${phase}" = "Bound" ]; then
     lag="$(cat "${STATE}/ready_lag" 2>/dev/null || printf '0')"
     if [ "${lag}" -gt 0 ]; then
-      printf '%s' "$((lag))" > "${STATE}/ready_lag"
-      printf '%s' "$((replicas - 1))"
       printf '%s' "$((lag - 1))" > "${STATE}/ready_lag"
+      printf '%s' "$((replicas - 1))"
       return
     fi
   fi
@@ -66,7 +66,7 @@ case "${cmd}" in
             cat "${STATE}/annotation_prescale" 2>/dev/null || printf ''
             ;;
           *volumeClaimTemplates\[\*\]*metadata.name*)
-            printf '%s\n' ${MOCK_VCT_NAMES:-data}
+            printf '%s\n' ${MOCK_VCT_NAMES-data}
             ;;
           *readyReplicas*) ready_replicas ;;
           *spec.replicas*) cat "${STATE}/sts_replicas" ;;
@@ -83,6 +83,9 @@ case "${cmd}" in
           *dataSource.apiGroup}*) printf '%s' "${MOCK_DS_API_GROUP:-}" ;;
           *metadata.name*) printf 'data' ;;
         esac
+        ;;
+      storageclass|storageclasses)
+        printf '%s\n' "${MOCK_DEFAULT_SC:-}"
         ;;
       pods)
         if [ -f "${STATE}/pod_kv-store-2" ]; then
@@ -169,6 +172,10 @@ case "${cmd}" in
   apply)
     file="${2:-}"
     pvc_name="$(awk '/^  name:/ {print $2; exit}' "${file}")"
+    if [ "${MOCK_FORBID_PVC_CREATE:-false}" = "true" ] && [ ! -f "$(pvc_file "${pvc_name}")" ]; then
+      printf '%s\n' 'Error from server (Forbidden): persistentvolumeclaims is forbidden: cannot create resource "persistentvolumeclaims"' >&2
+      exit 1
+    fi
     # kubectl apply is a POST for an absent object and a PATCH (and therefore
     # a different RBAC verb) for an existing one.
     if [ -f "$(pvc_file "${pvc_name}")" ]; then
@@ -312,6 +319,7 @@ printf 'Bound' > "${state}/pvc_data-kv-store-1"
 printf 'broken-storage-class' > "${state}/pvc_sc_data-kv-store-2"
 out="$(run_remediate "${state}" \
   MOCK_STORAGE_CLASS='' \
+  MOCK_DEFAULT_SC=standard \
   MOCK_VOLUME_MODE=Block \
   MOCK_DS_REF_KIND=VolumeSnapshot \
   MOCK_DS_REF_NAME=snap-1 \
@@ -461,15 +469,17 @@ esac
 [ -z "$(line_of "${state}/actions.log" "kubectl delete")" ] \
   || fail "a foreign PVC name caused a delete"
 
-# 13. Same StorageClass as the template, no volumeName, still Pending =
-#     provisioner problem; refuse instead of recreating the same claim.
+# 13. Same effective StorageClass as the template, no volumeName, still Pending =
+#     provisioner problem; refuse instead of recreating the same claim. The
+#     scenario's own template declares no storage class, so the cluster default
+#     is what the claim ends up with.
 state="${TMP_DIR}/same-storage-class"
 seed_state "${state}" "Pending" 3
 printf 'Bound' > "${state}/pvc_data-kv-store-0"
 printf 'Bound' > "${state}/pvc_data-kv-store-1"
-printf 'default' > "${state}/pvc_sc_data-kv-store-2"
+printf 'standard' > "${state}/pvc_sc_data-kv-store-2"
 rc=0
-out="$(run_remediate "${state}" 2>&1)" || rc=$?
+out="$(run_remediate "${state}" MOCK_STORAGE_CLASS='' MOCK_DEFAULT_SC=standard 2>&1)" || rc=$?
 [ "${rc}" -ne 0 ] || fail "a provisioner-side Pending PVC was treated as remediable"
 case "${out}" in
   *"provisioner is unhealthy"*) ;;
@@ -484,8 +494,9 @@ state="${TMP_DIR}/stale-volume-name"
 seed_state "${state}" "Pending" 3
 printf 'Bound' > "${state}/pvc_data-kv-store-0"
 printf 'Bound' > "${state}/pvc_data-kv-store-1"
-printf 'default' > "${state}/pvc_sc_data-kv-store-2"
-out="$(run_remediate "${state}" MOCK_PVC_VOLUME_NAME=pvc-deadbeef 2>&1)" \
+printf 'standard' > "${state}/pvc_sc_data-kv-store-2"
+out="$(run_remediate "${state}" MOCK_STORAGE_CLASS='' MOCK_DEFAULT_SC=standard \
+  MOCK_PVC_VOLUME_NAME=pvc-deadbeef 2>&1)" \
   || fail "a stale volumeName case exited non-zero: ${out}"
 case "${out}" in
   *"SUCCESS"*) ;;
@@ -501,7 +512,7 @@ rc=0
 out="$(run_remediate "${state}" MOCK_VCT_NAMES='data logs' 2>&1)" || rc=$?
 [ "${rc}" -ne 0 ] || fail "a multi-template StatefulSet was accepted"
 case "${out}" in
-  *"only supports a single template"*) ;;
+  *"exactly one template is supported"*) ;;
   *) fail "multi-template refusal was not explicit: ${out}" ;;
 esac
 
@@ -512,8 +523,8 @@ seed_state "${state}" "Bound" 2
 printf 'Bound' > "${state}/pvc_data-kv-store-0"
 printf 'Bound' > "${state}/pvc_data-kv-store-1"
 printf '3' > "${state}/annotation_prescale"
-printf '1' > "${state}/ready_lag"
-out="$(run_remediate "${state}" MOCK_READY_LAG=1 VERIFY_TIMEOUT=5 VERIFY_INTERVAL=1 2>&1)" \
+printf '3' > "${state}/ready_lag"
+out="$(run_remediate "${state}" MOCK_READY_LAG=3 VERIFY_TIMEOUT=10 VERIFY_INTERVAL=1 2>&1)" \
   || fail "interrupted-run recovery exited non-zero: ${out}"
 case "${out}" in
   *"Found interrupted-run marker"*) ;;
@@ -524,10 +535,28 @@ esac
 [ -f "${state}/annotation_prescale" ] \
   && fail "interrupted-run marker was not cleared after recovery"
 case "${out}" in
-  *"All PVCs are Bound"*) fail "recovery fell through to the all-Bound error: ${out}" ;;
+  *"no unbound PVC to repair"*) fail "recovery fell through to the all-Bound error: ${out}" ;;
 esac
 
-# 17. A stale marker must never shrink a StatefulSet someone else scaled up.
+# 17. Recovery that never becomes ready must say so, not claim the wrong cause.
+state="${TMP_DIR}/recovery-plateau"
+seed_state "${state}" "Bound" 2
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf '3' > "${state}/annotation_prescale"
+printf '9' > "${state}/ready_lag"
+rc=0
+out="$(run_remediate "${state}" MOCK_READY_LAG=9 VERIFY_TIMEOUT=2 VERIFY_INTERVAL=1 2>&1)" || rc=$?
+[ "${rc}" -ne 0 ] || fail "a recovery that never became ready exited 0"
+case "${out}" in
+  *"no unbound PVC to repair"*) fail "recovery reported the wrong cause: ${out}" ;;
+esac
+case "${out}" in
+  *"claim repair already completed"*) ;;
+  *) fail "recovery plateau was not diagnosed truthfully: ${out}" ;;
+esac
+
+# 18. A stale marker must never shrink a StatefulSet someone else scaled up.
 state="${TMP_DIR}/stale-marker"
 seed_state "${state}" "Bound" 5
 printf 'Bound' > "${state}/pvc_data-kv-store-0"
@@ -545,7 +574,88 @@ esac
 [ -f "${state}/annotation_prescale" ] \
   && fail "stale marker was not cleared"
 
-# 18. Contract guards for the reporter-facing fix and the runner RBAC.
+# 19. A garbage marker is ignored and cleared, and never reaches kubectl scale.
+state="${TMP_DIR}/garbage-marker"
+seed_state "${state}" "Bound" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'abc' > "${state}/annotation_prescale"
+out="$(run_remediate "${state}" 2>&1)" || fail "garbage-marker case exited non-zero: ${out}"
+case "${out}" in
+  *"Ignoring unusable"*) ;;
+  *) fail "garbage marker was not rejected: ${out}" ;;
+esac
+[ -f "${state}/annotation_prescale" ] && fail "garbage marker was not cleared"
+[ -z "$(line_of "${state}/actions.log" "kubectl scale")" ] \
+  || fail "a garbage marker triggered a scale call"
+
+# 20. A failure after the pre-scale marker is written, where the restore
+#     succeeds, must still clear the marker.
+state="${TMP_DIR}/trap-restores"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'broken-storage-class' > "${state}/pvc_sc_data-kv-store-2"
+rc=0
+out="$(run_remediate "${state}" MOCK_FORBID_PVC_CREATE=true 2>&1)" || rc=$?
+[ "${rc}" -ne 0 ] || fail "a forbidden PVC create exited 0"
+[ "$(cat "${state}/sts_replicas")" = "3" ] \
+  || fail "the EXIT trap did not restore replicas"
+[ -f "${state}/annotation_prescale" ] \
+  && fail "the EXIT trap restored replicas but left the marker behind"
+
+# 21. Verifying tolerates unusable tuning values instead of hanging or skipping.
+state="${TMP_DIR}/bad-verify-timeout"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'broken-storage-class' > "${state}/pvc_sc_data-kv-store-2"
+out="$(run_remediate "${state}" VERIFY_TIMEOUT=abc 2>&1)" \
+  || fail "a non-integer VERIFY_TIMEOUT broke the run: ${out}"
+case "${out}" in
+  *"SUCCESS"*) ;;
+  *) fail "a non-integer VERIFY_TIMEOUT prevented convergence: ${out}" ;;
+esac
+
+state="${TMP_DIR}/bad-verify-interval"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'broken-storage-class' > "${state}/pvc_sc_data-kv-store-2"
+printf '1' > "${state}/ready_lag"
+out="$(run_remediate "${state}" MOCK_READY_LAG=1 VERIFY_INTERVAL=abc VERIFY_TIMEOUT=10 2>&1)" \
+  || fail "a non-integer VERIFY_INTERVAL broke the run: ${out}"
+case "${out}" in
+  *"SUCCESS"*) ;;
+  *) fail "a non-integer VERIFY_INTERVAL prevented convergence: ${out}" ;;
+esac
+
+# 21b. A StatefulSet without a volumeClaimTemplate is refused explicitly.
+state="${TMP_DIR}/no-template"
+seed_state "${state}" "Pending" 3
+rc=0
+out="$(run_remediate "${state}" MOCK_VCT_NAMES='' 2>&1)" || rc=$?
+[ "${rc}" -ne 0 ] || fail "a StatefulSet without a volumeClaimTemplate was accepted"
+case "${out}" in
+  *"has 0 volumeClaimTemplates"*) ;;
+  *) fail "missing-template refusal was not explicit: ${out}" ;;
+esac
+
+# 22. The Phase-3 reconcile wait must really loop, not read readiness once.
+state="${TMP_DIR}/phase3-lag"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'broken-storage-class' > "${state}/pvc_sc_data-kv-store-2"
+printf '2' > "${state}/ready_lag"
+out="$(run_remediate "${state}" MOCK_READY_LAG=2 VERIFY_TIMEOUT=10 VERIFY_INTERVAL=1 2>&1)" \
+  || fail "Phase 3 gave up while readiness was still converging: ${out}"
+case "${out}" in
+  *"SUCCESS"*) ;;
+  *) fail "Phase 3 did not wait for readiness: ${out}" ;;
+esac
+
+# 23. Contract guards for the reporter-facing fix and the runner RBAC.
 grep -Fq 'PVC_PHASE' "${REMEDIATE}" || fail "Phase 1 no longer reads .status.phase"
 # shellcheck disable=SC2016  # the pattern is literal source text, not an expansion
 grep -Fq '"${PVC_PHASE}" != "Bound"' "${REMEDIATE}" \
