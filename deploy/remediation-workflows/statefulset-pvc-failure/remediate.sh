@@ -7,8 +7,12 @@ set -e
 # test can exercise the not-ready path without waiting two minutes.
 VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-120}"
 VERIFY_INTERVAL="${VERIFY_INTERVAL:-5}"
+# How long a Pending claim that already asks for the right storage class is
+# given to bind before the run concludes the provisioner is unhealthy.
+PVC_BINDING_GRACE="${PVC_BINDING_GRACE:-10}"
 case "${VERIFY_TIMEOUT}" in ''|*[!0-9]*) VERIFY_TIMEOUT=120 ;; esac
 case "${VERIFY_INTERVAL}" in ''|*[!0-9]*) VERIFY_INTERVAL=5 ;; esac
+case "${PVC_BINDING_GRACE}" in ''|*[!0-9]*) PVC_BINDING_GRACE=10 ;; esac
 if [ "${VERIFY_INTERVAL}" -lt 1 ]; then
   VERIFY_INTERVAL=5
 fi
@@ -133,9 +137,17 @@ if [ "${VCT_COUNT}" -ne 1 ]; then
   exit 1
 fi
 # With no storage class on the template, admission assigns the cluster default,
-# so that is what a Pending claim must be compared against.
-DEFAULT_STORAGE_CLASS=$(kubectl get storageclass -o jsonpath='{range .items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")]}{.metadata.name}{"\n"}{end}' 2>/dev/null || echo "")
-DEFAULT_STORAGE_CLASS=$(printf '%s\n' "${DEFAULT_STORAGE_CLASS}" | awk 'NF {print; exit}')
+# so that is what a Pending claim must be compared against. Only resolved when
+# the template declares none.
+DEFAULT_STORAGE_CLASS=""
+DEFAULT_SC_COUNT=0
+if [ -z "${STORAGE_CLASS}" ]; then
+  DEFAULT_SC_TABLE=$(kubectl get storageclass -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.annotations.storageclass\.kubernetes\.io/is-default-class}{" "}{.metadata.annotations.storageclass\.beta\.kubernetes\.io/is-default-class}{"\n"}{end}' 2>/dev/null || echo "")
+  DEFAULT_SC_COUNT=$(printf '%s\n' "${DEFAULT_SC_TABLE}" | awk '$2 == "true" || $3 == "true"' | wc -l | tr -d ' ')
+  if [ "${DEFAULT_SC_COUNT}" -eq 1 ]; then
+    DEFAULT_STORAGE_CLASS=$(printf '%s\n' "${DEFAULT_SC_TABLE}" | awk '$2 == "true" || $3 == "true" {print $1; exit}')
+  fi
+fi
 EFFECTIVE_STORAGE_CLASS="${STORAGE_CLASS:-${DEFAULT_STORAGE_CLASS}}"
 echo "VolumeClaimTemplate: name=${VCT_NAME}, size=${STORAGE_SIZE}, storageClass=${EFFECTIVE_STORAGE_CLASS:-<none>}, volumeMode=${VOLUME_MODE:-Filesystem}"
 
@@ -184,6 +196,9 @@ if [ -z "${MISSING_PVC:-}" ]; then
       sleep "${VERIFY_INTERVAL}"
       ELAPSED=$((ELAPSED + VERIFY_INTERVAL))
     done
+    # Read once more: readiness can flip during the final interval.
+    READY=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+      -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
     if [ "${READY}" = "${DESIRED}" ]; then
       echo "All replicas are ready. No action needed."
       exit 0
@@ -286,6 +301,38 @@ create_pvc() {
   rm -f "${PVC_YAML}"
 }
 
+# A freshly created claim is Pending for a while even on a healthy cluster, so a
+# Pending claim that already asks for the right class is only evidence of a
+# provisioner fault after a grace period.
+if [ "${EXISTING_PHASE}" = "Pending" ]; then
+  PVC_STORAGE_CLASS=$(kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+    -o jsonpath='{.spec.storageClassName}' 2>/dev/null || echo "")
+  PVC_VOLUME_NAME=$(kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+    -o jsonpath='{.spec.volumeName}' 2>/dev/null || echo "")
+  if [ -z "${STORAGE_CLASS}" ] && [ "${DEFAULT_SC_COUNT}" -gt 1 ]; then
+    echo "ERROR: ${DEFAULT_SC_COUNT} StorageClasses are marked default, so the claim's effective class cannot be determined. Set storageClassName on the volumeClaimTemplate or fix the cluster default before rerunning."
+    exit 1
+  fi
+  if [ "${PVC_STORAGE_CLASS}" = "${EFFECTIVE_STORAGE_CLASS}" ] && [ -z "${PVC_VOLUME_NAME}" ]; then
+    echo "PVC ${MISSING_PVC} already uses '${EFFECTIVE_STORAGE_CLASS:-<none>}'; giving it ${PVC_BINDING_GRACE}s to bind before concluding the provisioner is unhealthy."
+    GRACE=0
+    while [ "${GRACE}" -lt "${PVC_BINDING_GRACE}" ]; do
+      sleep "${VERIFY_INTERVAL}"
+      GRACE=$((GRACE + VERIFY_INTERVAL))
+      EXISTING_PHASE=$(pvc_phase)
+      if [ "${EXISTING_PHASE}" = "Bound" ]; then
+        break
+      fi
+    done
+    if [ "${EXISTING_PHASE}" = "Bound" ]; then
+      echo "PVC ${MISSING_PVC} bound during the grace window; no repair needed."
+    else
+      echo "ERROR: PVC ${MISSING_PVC} already requests '${EFFECTIVE_STORAGE_CLASS:-<none>}' and is still Pending after ${PVC_BINDING_GRACE}s; the StorageClass or its provisioner is unhealthy, not the claim. Fix the storage backend instead."
+      exit 1
+    fi
+  fi
+fi
+
 if [ -n "${EXISTING_PHASE}" ] && [ "${EXISTING_PHASE}" = "Bound" ]; then
   echo "PVC ${MISSING_PVC} already exists and is Bound (auto-healed by StatefulSet controller)."
   echo "Deleting stuck pod to trigger reschedule..."
@@ -295,17 +342,6 @@ else
   # StatefulSet controller cannot recreate the pod (and hold the PVC protection
   # finalizer) while the broken PVC is being replaced.
   echo "PVC ${MISSING_PVC} is ${EXISTING_PHASE:-absent} (not Bound). Replacing it with a healthy PVC."
-
-  if [ "${EXISTING_PHASE}" = "Pending" ]; then
-    PVC_STORAGE_CLASS=$(kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
-      -o jsonpath='{.spec.storageClassName}' 2>/dev/null || echo "")
-    PVC_VOLUME_NAME=$(kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
-      -o jsonpath='{.spec.volumeName}' 2>/dev/null || echo "")
-    if [ "${PVC_STORAGE_CLASS}" = "${EFFECTIVE_STORAGE_CLASS}" ] && [ -z "${PVC_VOLUME_NAME}" ]; then
-      echo "ERROR: PVC ${MISSING_PVC} already requests the volumeClaimTemplate's storage class '${EFFECTIVE_STORAGE_CLASS:-<none>}' and is still Pending; the StorageClass or its provisioner is unhealthy, not the claim. Fix the storage backend instead."
-      exit 1
-    fi
-  fi
 
   ORIGINAL_REPLICAS="${DESIRED}"
   REPLICAS_RESTORED=false
@@ -393,6 +429,9 @@ while [ "${ELAPSED}" -lt "${VERIFY_TIMEOUT}" ]; do
   sleep "${VERIFY_INTERVAL}"
   ELAPSED=$((ELAPSED + VERIFY_INTERVAL))
 done
+# Read once more: readiness can flip during the final interval.
+NEW_READY=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+  -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
 
 echo "=== Phase 3: Verify ==="
 echo "Replicas: ${NEW_READY}/${DESIRED} ready"

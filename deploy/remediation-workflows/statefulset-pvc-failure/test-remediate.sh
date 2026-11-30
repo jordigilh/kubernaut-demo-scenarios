@@ -28,7 +28,19 @@ shift || true
 
 pvc_file() { printf '%s/pvc_%s' "${STATE}" "$1"; }
 pvc_phase_of() {
-  if [ -f "$(pvc_file "$1")" ]; then cat "$(pvc_file "$1")"; else printf ''; fi
+  local f
+  f="$(pvc_file "$1")"
+  [ -f "${f}" ] || { printf ''; return; }
+  if [ -n "${MOCK_BIND_AFTER_POLLS:-}" ] && [ "$1" = "data-kv-store-2" ] \
+    && [ "$(cat "${f}")" != "Bound" ]; then
+    polls="$(cat "${STATE}/bind_polls" 2>/dev/null || printf '0')"
+    polls=$((polls + 1))
+    printf '%s' "${polls}" > "${STATE}/bind_polls"
+    if [ "${polls}" -gt "${MOCK_BIND_AFTER_POLLS}" ]; then
+      printf 'Bound' > "${f}"
+    fi
+  fi
+  cat "${f}"
 }
 
 ready_replicas() {
@@ -36,7 +48,15 @@ ready_replicas() {
   # becomes ready once its PVC is Bound. A lag counter models the delay between
   # the claim binding and the new pod becoming ready.
   replicas="$(cat "${STATE}/sts_replicas")"
-  phase="$(pvc_phase_of data-kv-store-2)"
+  if [ -f "$(pvc_file data-kv-store-2)" ]; then
+    phase="$(cat "$(pvc_file data-kv-store-2)")"
+  else
+    phase=""
+  fi
+  if [ -n "${MOCK_READY_FORCE:-}" ]; then
+    printf '%s' "${MOCK_READY_FORCE}"
+    return
+  fi
   if [ -n "${MOCK_READY_OVERRIDE:-}" ] && [ -f "${STATE}/applied" ]; then
     printf '%s' "${MOCK_READY_OVERRIDE}"
     return
@@ -85,7 +105,17 @@ case "${cmd}" in
         esac
         ;;
       storageclass|storageclasses)
-        printf '%s\n' "${MOCK_DEFAULT_SC:-}"
+        if [ -n "${MOCK_DEFAULT_SC_MULTI:-}" ]; then
+          for sc in ${MOCK_DEFAULT_SC_MULTI}; do
+            printf '%s true -\n' "${sc}"
+          done
+        elif [ -n "${MOCK_DEFAULT_SC:-}" ]; then
+          printf '%s true -\n' "${MOCK_DEFAULT_SC}"
+        elif [ -n "${MOCK_STORAGE_CLASSES:-}" ]; then
+          for sc in ${MOCK_STORAGE_CLASSES}; do
+            printf '%s - -\n' "${sc}"
+          done
+        fi
         ;;
       pods)
         if [ -f "${STATE}/pod_kv-store-2" ]; then
@@ -100,7 +130,7 @@ case "${cmd}" in
         fi
         if [ -f "$(pvc_file "${name}")" ]; then
           case "$*" in
-            *status.phase*) cat "$(pvc_file "${name}")" ;;
+            *status.phase*) pvc_phase_of "${name}" ;;
             *storageClassName*)
               cat "${STATE}/pvc_sc_${name}" 2>/dev/null || printf '%s' "${MOCK_STORAGE_CLASS-default}"
               ;;
@@ -479,7 +509,7 @@ printf 'Bound' > "${state}/pvc_data-kv-store-0"
 printf 'Bound' > "${state}/pvc_data-kv-store-1"
 printf 'standard' > "${state}/pvc_sc_data-kv-store-2"
 rc=0
-out="$(run_remediate "${state}" MOCK_STORAGE_CLASS='' MOCK_DEFAULT_SC=standard 2>&1)" || rc=$?
+out="$(run_remediate "${state}" MOCK_STORAGE_CLASS='' MOCK_DEFAULT_SC=standard PVC_BINDING_GRACE=0 2>&1)" || rc=$?
 [ "${rc}" -ne 0 ] || fail "a provisioner-side Pending PVC was treated as remediable"
 case "${out}" in
   *"provisioner is unhealthy"*) ;;
@@ -655,8 +685,87 @@ case "${out}" in
   *) fail "Phase 3 did not wait for readiness: ${out}" ;;
 esac
 
-# 23. Contract guards for the reporter-facing fix and the runner RBAC.
-grep -Fq 'PVC_PHASE' "${REMEDIATE}" || fail "Phase 1 no longer reads .status.phase"
+# 23. A claim that binds during the grace window is healthy, not a provisioner
+#     fault: no delete, no recreate, just the pod reschedule.
+state="${TMP_DIR}/binds-during-grace"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'standard' > "${state}/pvc_sc_data-kv-store-2"
+out="$(run_remediate "${state}" MOCK_STORAGE_CLASS='' MOCK_DEFAULT_SC=standard \
+  MOCK_BIND_AFTER_POLLS=2 PVC_BINDING_GRACE=4 VERIFY_INTERVAL=1 2>&1)" \
+  || fail "a claim that bound during grace failed the run: ${out}"
+case "${out}" in
+  *"bound during the grace window"*) ;;
+  *) fail "grace-window binding was not recognised: ${out}" ;;
+esac
+case "${out}" in
+  *"Deleting broken PVC"*) fail "a claim that bound was still deleted: ${out}" ;;
+esac
+grep -q 'delete pod kv-store-2' "${state}/actions.log" \
+  || fail "the stuck pod was not rescheduled after the claim bound"
+
+# 24. Two default StorageClasses make the effective class unknowable: refuse
+#     instead of guessing and deleting a claim that may be fine.
+state="${TMP_DIR}/multi-default-sc"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'standard' > "${state}/pvc_sc_data-kv-store-2"
+rc=0
+out="$(run_remediate "${state}" MOCK_STORAGE_CLASS='' MOCK_DEFAULT_SC_MULTI='fast standard' 2>&1)" || rc=$?
+[ "${rc}" -ne 0 ] || fail "an ambiguous default StorageClass was accepted"
+case "${out}" in
+  *"StorageClasses are marked default"*) ;;
+  *) fail "ambiguous default StorageClass was not reported: ${out}" ;;
+esac
+[ -z "$(line_of "${state}/actions.log" "kubectl delete")" ] \
+  || fail "an ambiguous default StorageClass led to a delete"
+
+# 25. Readiness is its own verdict leg: Bound claim + unready replicas is not
+#     success.
+state="${TMP_DIR}/bound-but-unready"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'broken-storage-class' > "${state}/pvc_sc_data-kv-store-2"
+rc=0
+out="$(run_remediate "${state}" MOCK_READY_OVERRIDE=2 VERIFY_TIMEOUT=2 VERIFY_INTERVAL=1 2>&1)" || rc=$?
+[ "${rc}" -ne 0 ] || fail "unready replicas with a Bound claim were reported as success"
+case "${out}" in
+  *SUCCESS*) fail "SUCCESS printed while replicas were unready: ${out}" ;;
+esac
+
+# 26. A claim that is already Bound but has a stuck pod still gets its pod
+#     rescheduled.
+state="${TMP_DIR}/bound-reschedule"
+seed_state "${state}" "Bound" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+out="$(run_remediate "${state}" TARGET_PVC=data-kv-store-2 MOCK_READY_FORCE=2 \
+  VERIFY_TIMEOUT=2 VERIFY_INTERVAL=1 2>&1)" || true
+grep -q 'delete pod kv-store-2' "${state}/actions.log" \
+  || fail "a Bound claim with a stuck pod did not trigger a reschedule"
+case "${out}" in
+  *"already exists and is Bound"*) ;;
+  *) fail "Bound-target reschedule path was not taken: ${out}" ;;
+esac
+
+# 28. Readiness that flips during the final interval must not be missed.
+state="${TMP_DIR}/flip-at-deadline"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'broken-storage-class' > "${state}/pvc_sc_data-kv-store-2"
+printf '1' > "${state}/ready_lag"
+out="$(run_remediate "${state}" MOCK_READY_LAG=1 VERIFY_TIMEOUT=1 VERIFY_INTERVAL=1 2>&1)" \
+  || fail "readiness that flipped at the deadline was reported as failure: ${out}"
+case "${out}" in
+  *"SUCCESS"*) ;;
+  *) fail "the final readiness re-read was missing: ${out}" ;;
+esac
+
+# 27. Contract guards for the reporter-facing fix and the runner RBAC.grep -Fq 'PVC_PHASE' "${REMEDIATE}" || fail "Phase 1 no longer reads .status.phase"
 # shellcheck disable=SC2016  # the pattern is literal source text, not an expansion
 grep -Fq '"${PVC_PHASE}" != "Bound"' "${REMEDIATE}" \
   || fail "Phase 1 no longer accepts non-Bound PVCs"

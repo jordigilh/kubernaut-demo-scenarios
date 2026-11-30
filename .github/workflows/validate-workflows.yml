@@ -121,10 +121,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Exercise non-Bound PVC selection (kubernaut-demo-scenarios#467)
-        run: bash deploy/remediation-workflows/statefulset-pvc-failure/test-remediate.sh
+      - name: Exercise non-Bound PVC selection with bash (job image /bin/sh)
+        run: REMEDIATE_SHELL=bash bash deploy/remediation-workflows/statefulset-pvc-failure/test-remediate.sh
 
-      - name: Exercise non-Bound PVC selection under dash (job image shell)
+      - name: Exercise non-Bound PVC selection under dash (portability)
         run: REMEDIATE_SHELL=dash bash deploy/remediation-workflows/statefulset-pvc-failure/test-remediate.sh
 
   demo-monitoring-contract:
