@@ -3,6 +3,11 @@ set -e
 
 : "${TARGET_RESOURCE_NAME:?TARGET_RESOURCE_NAME is required}"
 
+# Readiness polling for Phase 3 (seconds). Overridable so the offline contract
+# test can exercise the not-ready path without waiting two minutes.
+VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-120}"
+VERIFY_INTERVAL="${VERIFY_INTERVAL:-5}"
+
 # When the RCA targets a PVC (e.g. data-kv-store-2), derive the owning
 # StatefulSet name. PVC naming convention: <vct>-<sts>-<ordinal>.
 if [ "${TARGET_RESOURCE_KIND:-}" = "PersistentVolumeClaim" ]; then
@@ -30,8 +35,24 @@ if [ -z "${TARGET_RESOURCE_NAMESPACE:-}" ]; then
   echo "Discovered namespace: ${TARGET_RESOURCE_NAMESPACE}"
 fi
 
+PRE_SCALE_ANNOTATION="kubernaut.ai/pre-scale-replicas"
+
 echo "=== Phase 1: Validate ==="
 echo "Checking StatefulSet ${TARGET_RESOURCE_NAME} in ${TARGET_RESOURCE_NAMESPACE}..."
+
+# Recover from a previous attempt that was killed (SIGKILL, evicted node, Job
+# deadline) between the scale-down and the restore: the pre-scale replica count
+# is recorded on the StatefulSet so it survives the process. Without this, a
+# retry would read the reduced spec.replicas as healthy.
+PRE_SCALE_REPLICAS=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+  -o jsonpath='{.metadata.annotations.kubernaut\.ai/pre-scale-replicas}' 2>/dev/null || echo "")
+if [ -n "${PRE_SCALE_REPLICAS}" ]; then
+  echo "Found interrupted-run marker: ${PRE_SCALE_ANNOTATION}=${PRE_SCALE_REPLICAS}. Restoring replicas..."
+  kubectl scale statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+    --replicas="${PRE_SCALE_REPLICAS}"
+  kubectl annotate statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+    "${PRE_SCALE_ANNOTATION}-" >/dev/null
+fi
 
 READY=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
   -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
@@ -50,7 +71,24 @@ STORAGE_SIZE=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RE
   -o jsonpath='{.spec.volumeClaimTemplates[0].spec.resources.requests.storage}')
 VCT_NAME=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
   -o jsonpath='{.spec.volumeClaimTemplates[0].metadata.name}')
-echo "VolumeClaimTemplate: name=${VCT_NAME}, size=${STORAGE_SIZE}, storageClass=${STORAGE_CLASS:-default}"
+ACCESS_MODES=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+  -o jsonpath='{.spec.volumeClaimTemplates[0].spec.accessModes}' 2>/dev/null || echo "")
+VOLUME_MODE=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+  -o jsonpath='{.spec.volumeClaimTemplates[0].spec.volumeMode}' 2>/dev/null || echo "")
+DATASOURCE_KIND=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+  -o jsonpath='{.spec.volumeClaimTemplates[0].spec.dataSourceRef.kind}' 2>/dev/null || echo "")
+DATASOURCE_NAME=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+  -o jsonpath='{.spec.volumeClaimTemplates[0].spec.dataSourceRef.name}' 2>/dev/null || echo "")
+if [ -z "${DATASOURCE_KIND}" ] || [ -z "${DATASOURCE_NAME}" ]; then
+  DATASOURCE_KIND=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+    -o jsonpath='{.spec.volumeClaimTemplates[0].spec.dataSource.kind}' 2>/dev/null || echo "")
+  DATASOURCE_NAME=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+    -o jsonpath='{.spec.volumeClaimTemplates[0].spec.dataSource.name}' 2>/dev/null || echo "")
+fi
+if [ -z "${ACCESS_MODES}" ] || [ "${ACCESS_MODES}" = "[]" ]; then
+  ACCESS_MODES='[ReadWriteOnce]'
+fi
+echo "VolumeClaimTemplate: name=${VCT_NAME}, size=${STORAGE_SIZE}, storageClass=${STORAGE_CLASS:-default}, volumeMode=${VOLUME_MODE:-Filesystem}"
 
 PENDING_PODS=$(kubectl get pods -n "${TARGET_RESOURCE_NAMESPACE}" -l "app=${TARGET_RESOURCE_NAME}" \
   --field-selector=status.phase=Pending -o name 2>/dev/null || echo "")
@@ -85,60 +123,96 @@ if [ -z "${MISSING_PVC:-}" ]; then
   echo "ERROR: All PVCs are Bound; no unbound PVC to repair (issue may be different than expected)"
   exit 1
 fi
+
+# The replacement path scales the StatefulSet to the PVC's ordinal, so the name
+# must belong to this StatefulSet and the ordinal must exist within it.
+EXPECTED_PREFIX="${VCT_NAME}-${TARGET_RESOURCE_NAME}-"
+case "${MISSING_PVC}" in
+  "${EXPECTED_PREFIX}"*) ;;
+  *)
+    echo "ERROR: PVC '${MISSING_PVC}' does not follow the StatefulSet naming convention '${EXPECTED_PREFIX}<ordinal>'; refusing to act on ${TARGET_RESOURCE_NAME}."
+    exit 1
+    ;;
+esac
+POD_INDEX="${MISSING_PVC#"${EXPECTED_PREFIX}"}"
+case "${POD_INDEX}" in
+  ''|*[!0-9]*)
+    echo "ERROR: Cannot read an ordinal from PVC '${MISSING_PVC}' (suffix '${POD_INDEX}')."
+    exit 1
+    ;;
+esac
+if [ "${POD_INDEX}" -ge "${DESIRED}" ]; then
+  echo "ERROR: PVC '${MISSING_PVC}' has ordinal ${POD_INDEX}, outside the StatefulSet's 0..$((DESIRED - 1)) range."
+  exit 1
+fi
+STUCK_POD="${TARGET_RESOURCE_NAME}-${POD_INDEX}"
+
 echo "Missing PVC: ${MISSING_PVC}"
+if [ "${PENDING_PODS}" = "none" ] || [ -z "${PENDING_PODS}" ]; then
+  echo "No stuck pod in the namespace; continuing because PVC ${MISSING_PVC} is not Bound and the pod will be recreated after the repair."
+fi
 echo "Validated: StatefulSet has an unbound PVC causing stuck pod."
 
 echo "=== Phase 2: Action ==="
 
-POD_INDEX=$(echo "${MISSING_PVC}" | grep -o '[0-9]*$' || true)
-STUCK_POD=""
-if [ -n "${POD_INDEX}" ]; then
-  STUCK_POD="${TARGET_RESOURCE_NAME}-${POD_INDEX}"
-fi
-
 EXISTING_PHASE=$(kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
   -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
 
-create_pvc() {
-  PVC_YAML="/tmp/pvc-${MISSING_PVC}.yaml"
-  cat > "${PVC_YAML}" <<PVCEOF
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: ${MISSING_PVC}
-  namespace: ${TARGET_RESOURCE_NAMESPACE}
-  labels:
-    app: ${TARGET_RESOURCE_NAME}
-spec:
-  accessModes:
-  - ReadWriteOnce
-  resources:
-    requests:
-      storage: ${STORAGE_SIZE}
-PVCEOF
-  if [ -n "${STORAGE_CLASS}" ]; then
-    echo "  storageClassName: ${STORAGE_CLASS}" >> "${PVC_YAML}"
-  fi
-  kubectl apply -f "${PVC_YAML}"
-  rm -f "${PVC_YAML}"
-}
-
 pvc_phase() {
   kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
-    -o jsonpath='{.status.phase}' 2>/dev/null || echo ""
+    -o jsonpath='{.status.phase}' 2>/dev/null || printf ''
+}
+
+pvc_present() {
+  kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" >/dev/null 2>&1
+}
+
+create_pvc() {
+  # The claim is recreated from the volumeClaimTemplate's fields that matter for
+  # binding and mounting. A LabelSelector on the template is intentionally not
+  # copied: it would pin the new claim to the old (dead) PV.
+  PVC_YAML="/tmp/pvc-${MISSING_PVC}.yaml"
+  {
+    printf 'apiVersion: v1\nkind: PersistentVolumeClaim\n'
+    printf 'metadata:\n  name: %s\n  namespace: %s\n  labels:\n    app: %s\n' \
+      "${MISSING_PVC}" "${TARGET_RESOURCE_NAMESPACE}" "${TARGET_RESOURCE_NAME}"
+    printf 'spec:\n'
+    printf '  accessModes: %s\n' "${ACCESS_MODES}"
+    if [ -n "${VOLUME_MODE}" ]; then
+      printf '  volumeMode: %s\n' "${VOLUME_MODE}"
+    fi
+    if [ -n "${STORAGE_CLASS}" ]; then
+      printf '  storageClassName: %s\n' "${STORAGE_CLASS}"
+    fi
+    printf '  resources:\n    requests:\n      storage: %s\n' "${STORAGE_SIZE}"
+    if [ -n "${DATASOURCE_KIND}" ] && [ -n "${DATASOURCE_NAME}" ]; then
+      printf '  dataSource:\n    kind: %s\n    name: %s\n' "${DATASOURCE_KIND}" "${DATASOURCE_NAME}"
+    fi
+  } > "${PVC_YAML}"
+  kubectl apply -f "${PVC_YAML}"
+  rm -f "${PVC_YAML}"
 }
 
 if [ -n "${EXISTING_PHASE}" ] && [ "${EXISTING_PHASE}" = "Bound" ]; then
   echo "PVC ${MISSING_PVC} already exists and is Bound (auto-healed by StatefulSet controller)."
   echo "Deleting stuck pod to trigger reschedule..."
   kubectl delete pod "${STUCK_POD}" -n "${TARGET_RESOURCE_NAMESPACE}" --ignore-not-found --grace-period=0
-elif [ -n "${POD_INDEX}" ]; then
+else
   # Deterministic replacement (#467): scale below the affected ordinal so the
   # StatefulSet controller cannot recreate the pod (and hold the PVC protection
   # finalizer) while the broken PVC is being replaced.
   echo "PVC ${MISSING_PVC} is ${EXISTING_PHASE:-absent} (not Bound). Replacing it with a healthy PVC."
-  ORIGINAL_REPLICAS=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
-    -o jsonpath='{.spec.replicas}' 2>/dev/null || echo "${DESIRED}")
+
+  if [ "${EXISTING_PHASE}" = "Pending" ]; then
+    PVC_STORAGE_CLASS=$(kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+      -o jsonpath='{.spec.storageClassName}' 2>/dev/null || echo "")
+    if [ "${PVC_STORAGE_CLASS}" = "${STORAGE_CLASS}" ]; then
+      echo "ERROR: PVC ${MISSING_PVC} already requests the volumeClaimTemplate's storage class '${STORAGE_CLASS:-<cluster default>}' and is still Pending; the StorageClass or its provisioner is unhealthy, not the claim. Fix the storage backend instead."
+      exit 1
+    fi
+  fi
+
+  ORIGINAL_REPLICAS="${DESIRED}"
   REPLICAS_RESTORED=false
   # The restore must never be silently lost: a failed restore leaves the
   # workload scaled down, and a later invocation would read the reduced count as
@@ -162,12 +236,16 @@ elif [ -n "${POD_INDEX}" ]; then
   restore_on_exit() {
     if [ "${REPLICAS_RESTORED}" != "true" ]; then
       if ! restore_replicas; then
-        echo "ERROR: StatefulSet ${TARGET_RESOURCE_NAME} is left at ${POD_INDEX} replica(s); manual scale to ${ORIGINAL_REPLICAS} required." >&2
+        echo "ERROR: StatefulSet ${TARGET_RESOURCE_NAME} is left at ${POD_INDEX} replica(s); the ${PRE_SCALE_ANNOTATION} annotation keeps the original count (${ORIGINAL_REPLICAS}) for the next run, but manual scale to ${ORIGINAL_REPLICAS} may be needed." >&2
       fi
     fi
   }
   trap restore_on_exit EXIT
   trap 'exit 1' INT TERM
+
+  # Record the pre-scale count before scaling, so a SIGKILL cannot lose it.
+  kubectl annotate statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+    "${PRE_SCALE_ANNOTATION}=${ORIGINAL_REPLICAS}" --overwrite >/dev/null
 
   echo "Scaling StatefulSet to ${POD_INDEX} replica(s) to release ${STUCK_POD}..."
   kubectl scale statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
@@ -180,9 +258,9 @@ elif [ -n "${POD_INDEX}" ]; then
     kubectl delete pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
       --wait=true --timeout=60s 2>/dev/null || true
     WAITED=0
-    while [ -n "$(pvc_phase)" ]; do
+    while pvc_present; do
       if [ "${WAITED}" -ge 60 ]; then
-        echo "ERROR: PVC ${MISSING_PVC} still in $(pvc_phase) state after delete attempt."
+        echo "ERROR: PVC ${MISSING_PVC} still present after the delete attempt (phase=$(pvc_phase))." >&2
         exit 1
       fi
       sleep 2
@@ -194,38 +272,26 @@ elif [ -n "${POD_INDEX}" ]; then
   create_pvc
 
   if restore_replicas; then
+    kubectl annotate statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
+      "${PRE_SCALE_ANNOTATION}-" >/dev/null
     trap - EXIT INT TERM
   else
     echo "ERROR: Could not restore StatefulSet ${TARGET_RESOURCE_NAME} to ${ORIGINAL_REPLICAS} replica(s); the EXIT trap will retry once more." >&2
     exit 1
   fi
-else
-  # No ordinal in the PVC name (explicit TARGET_PVC): keep the generic path.
-  echo "PVC ${MISSING_PVC} exists but is ${EXISTING_PHASE:-absent} (not Bound)."
-  if [ -n "${STUCK_POD}" ]; then
-    echo "Deleting stuck pod ${STUCK_POD} to release PVC protection finalizer..."
-    kubectl delete pod "${STUCK_POD}" -n "${TARGET_RESOURCE_NAMESPACE}" --ignore-not-found --grace-period=0
-    sleep 3
-  fi
-  if [ -n "${EXISTING_PHASE}" ]; then
-    echo "Deleting broken PVC ${MISSING_PVC}..."
-    kubectl delete pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
-      --wait=true --timeout=60s 2>/dev/null || true
-  fi
-  create_pvc
 fi
 
-echo "Waiting for StatefulSet to reconcile (up to 120s)..."
+echo "Waiting for StatefulSet to reconcile (up to ${VERIFY_TIMEOUT}s)..."
 NEW_READY="0"
 ELAPSED=0
-while [ "${ELAPSED}" -lt 120 ]; do
+while [ "${ELAPSED}" -lt "${VERIFY_TIMEOUT}" ]; do
   NEW_READY=$(kubectl get statefulset "${TARGET_RESOURCE_NAME}" -n "${TARGET_RESOURCE_NAMESPACE}" \
     -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
   if [ "${NEW_READY}" = "${DESIRED}" ]; then
     break
   fi
-  sleep 5
-  ELAPSED=$((ELAPSED + 5))
+  sleep "${VERIFY_INTERVAL}"
+  ELAPSED=$((ELAPSED + VERIFY_INTERVAL))
 done
 
 echo "=== Phase 3: Verify ==="

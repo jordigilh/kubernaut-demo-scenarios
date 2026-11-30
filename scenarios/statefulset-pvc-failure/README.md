@@ -67,8 +67,13 @@ The `inject-pvc-issue.sh` script:
 3. Creates a replacement PVC with StorageClass `broken-storage-class` (doesn't exist)
 4. Scales back to 3 replicas — `kv-store-2` recreated but stuck in Pending
 
-The workflow detects the non-Bound PVC, deletes it, recreates it with the cluster
-default StorageClass, and the pod recovers.
+The workflow selects the non-Bound PVC and replaces it without racing the
+StatefulSet controller: it scales the StatefulSet below the affected ordinal
+(recording the original count in a `kubernaut.ai/pre-scale-replicas` annotation),
+deletes the stuck pod and the broken PVC, recreates the PVC from the
+`volumeClaimTemplate` (storage class, access modes, volume mode and data source),
+then restores the replica count. The pod recovers and the workflow verifies that
+the PVC is `Bound` before reporting success.
 
 ## Prerequisites
 
@@ -96,9 +101,15 @@ scoped permissions (created automatically when workflows are seeded via
 
 | API group | Resources | Verbs |
 |-----------|-----------|-------|
-| apps | statefulsets | get, list |
-| core | persistentvolumeclaims | get, list, create, delete |
-| core | pods | get, list, delete |
+| apps | statefulsets | get, list, watch, patch |
+| apps | statefulsets/scale | get, update, patch |
+| core | persistentvolumeclaims | get, list, watch, create, patch, delete |
+| core | pods | get, list, watch, delete |
+
+`statefulsets/scale` is required because `kubectl scale` authorizes the scale
+subresource separately, and `patch` on `statefulsets` is used for the
+`kubernaut.ai/pre-scale-replicas` marker that lets an interrupted run restore the
+replica count.
 
 ## Running the Scenario
 
