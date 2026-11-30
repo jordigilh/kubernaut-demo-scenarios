@@ -27,6 +27,19 @@ cmd="${1:-}"
 shift || true
 
 pvc_file() { printf '%s/pvc_%s' "${STATE}" "$1"; }
+# A PVC stuck in Termination stays present for a few polls, as on a real cluster
+# while its pvc-protection finalizer clears.
+pvc_poll() {
+  if [ -f "${STATE}/pvc_polls" ]; then
+    polls="$(cat "${STATE}/pvc_polls")"
+    polls=$((polls + 1))
+    printf '%s' "${polls}" > "${STATE}/pvc_polls"
+    if [ "${polls}" -ge "${MOCK_PVC_STUCK_POLLS:-1}" ]; then
+      rm -f "${STATE}/pvc_polls"
+      rm -f "${STATE}/pvc_data-kv-store-2"
+    fi
+  fi
+}
 pvc_phase_of() {
   local f
   f="$(pvc_file "$1")"
@@ -132,6 +145,7 @@ case "${cmd}" in
           name="${1:-}"
           shift || true
         fi
+        pvc_poll
         if [ -f "$(pvc_file "${name}")" ]; then
           case "$*" in
             *status.phase*) pvc_phase_of "${name}" ;;
@@ -187,7 +201,16 @@ case "${cmd}" in
     target="${1:-}"
     case "${target}" in
       pod/*)
-        [ ! -f "${STATE}/pod_${target#pod/}" ] && exit 0
+        name="${target#pod/}"
+        if [ -n "${MOCK_POD_STUCK_POLLS:-}" ] && [ -f "${STATE}/pod_${name}" ]; then
+          polls="$(cat "${STATE}/pod_polls" 2>/dev/null || printf '0')"
+          polls=$((polls + 1))
+          printf '%s' "${polls}" > "${STATE}/pod_polls"
+          if [ "${polls}" -ge "${MOCK_POD_STUCK_POLLS}" ]; then
+            rm -f "${STATE}/pod_${name}"
+          fi
+        fi
+        [ ! -f "${STATE}/pod_${name}" ] && exit 0
         exit 1
         ;;
     esac
@@ -197,9 +220,24 @@ case "${cmd}" in
     res="${1:-}"
     shift || true
     case "${res}" in
-      pod/*) rm -f "${STATE}/pod_${res#pod/}" ;;
-      pvc/*) rm -f "$(pvc_file "${res#pvc/}")" ;;
-      pod|pvc) rm -f "${STATE}/${res}_${1:-}" ;;
+      pod/*)
+        if [ -n "${MOCK_POD_STUCK_POLLS:-}" ]; then
+          : > "${STATE}/pod_polls"
+        else
+          rm -f "${STATE}/pod_${res#pod/}"
+        fi
+        ;;
+      pvc/*)
+        if [ -n "${MOCK_PVC_STUCK_POLLS:-}" ]; then
+          printf 'Pending' > "$(pvc_file "${res#pvc/}")"
+          printf '0' > "${STATE}/pvc_polls"
+        else
+          rm -f "$(pvc_file "${res#pvc/}")"
+        fi
+        ;;
+      pod|pvc)
+        rm -f "${STATE}/${res}_${1:-}"
+        ;;
     esac
     exit 0
     ;;
@@ -278,6 +316,15 @@ assert_order() { # <log> <first> <second>
   [ "${a}" -lt "${b}" ] || fail "expected '$2' before '$3' (lines ${a}, ${b})"
 }
 
+assert_between() { # <log> <start> <end> <pattern>
+  local log="$1" start end
+  start="$(line_of "${log}" "$2")"
+  end="$(line_of "${log}" "$3")"
+  awk -v s="${start}" -v e="${end}" -v pat="$4" \
+    'NR > s && NR < e && index($0, pat) {found=1} END {exit !found}' "${log}" \
+    || fail "expected '$4' between '$2' and '$3'"
+}
+
 # 1. Healthy fixture: every PVC is Bound -> no-op, nothing mutated.
 state="${TMP_DIR}/healthy"
 seed_state "${state}" "Bound" 3
@@ -313,9 +360,13 @@ esac
 # The controller-race fix is the ordering, so the ordering must be asserted.
 log="${state}/actions.log"
 assert_order "${log}" "kubernaut.ai/pre-scale-replicas=3" "--replicas=2"
-assert_order "${log}" "--replicas=2" "delete pvc data-kv-store-2"
+assert_order "${log}" "--replicas=2" "wait --for=delete pod/kv-store-2"
+assert_order "${log}" "wait --for=delete pod/kv-store-2" "delete pvc data-kv-store-2"
 assert_order "${log}" "delete pvc data-kv-store-2" "apply"
 assert_order "${log}" "apply" "--replicas=3"
+# The wait loop between deleting and recreating is what turns a Terminating
+# claim into a clean wait instead of an apply-over.
+assert_between "${log}" "delete pvc data-kv-store-2" "apply" "kubectl get pvc data-kv-store-2"
 grep -q '^apply create$' "${log}" \
   || fail "recreated PVC was applied as a patch instead of a create"
 [ -f "${state}/annotation_prescale" ] \
@@ -826,6 +877,55 @@ out="$(run_remediate "${state}" TARGET_PVC=data-kv-store-2 MOCK_READY_OVERRIDE=2
 case "${out}" in
   *"Another claim of this StatefulSet is also not Bound: data-kv-store-0"*) ;;
   *) fail "the second unbound claim was not named: ${out}" ;;
+esac
+
+# 30. A claim that is absent while the cluster has no default StorageClass can
+#     never bind, so the run must refuse before creating it.
+state="${TMP_DIR}/absent-no-default-sc"
+seed_state "${state}" "absent" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+rc=0
+out="$(run_remediate "${state}" MOCK_STORAGE_CLASS='' 2>&1)" || rc=$?
+[ "${rc}" -ne 0 ] || fail "an unbindable replacement claim was created"
+case "${out}" in
+  *"no default StorageClass"*) ;;
+  *) fail "absent-claim no-default case was not diagnosed: ${out}" ;;
+esac
+[ -z "$(line_of "${state}/actions.log" "kubectl apply")" ] \
+  || fail "a claim was created although it could never bind"
+[ -z "$(line_of "${state}/actions.log" "kubectl scale")" ] \
+  || fail "the StatefulSet was scaled although no claim could bind"
+
+# 31. A claim that is Terminating for a few polls still gets replaced once it is
+#     gone, rather than being applied over.
+state="${TMP_DIR}/terminating-pvc"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'broken-storage-class' > "${state}/pvc_sc_data-kv-store-2"
+printf '1' > "${state}/pod_polls"
+out="$(run_remediate "${state}" MOCK_PVC_STUCK_POLLS=2 MOCK_POD_STUCK_POLLS=2 2>&1)" \
+  || fail "a slow-deleting pod/PVC failed the run: ${out}"
+case "${out}" in
+  *"SUCCESS"*) ;;
+  *) fail "a Terminating claim was not waited out: ${out}" ;;
+esac
+grep -q '^apply create$' "${state}/actions.log" \
+  || fail "the replacement was applied over a still-present claim"
+
+# 32. A garbage grace value falls back to the documented default instead of 0.
+state="${TMP_DIR}/bad-grace"
+seed_state "${state}" "Pending" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+printf 'standard' > "${state}/pvc_sc_data-kv-store-2"
+out="$(run_remediate "${state}" MOCK_STORAGE_CLASS='' MOCK_DEFAULT_SC=standard \
+  MOCK_BIND_AFTER_POLLS=2 PVC_BINDING_GRACE=abc VERIFY_INTERVAL=1 2>&1)" \
+  || fail "a garbage grace value failed the run: ${out}"
+case "${out}" in
+  *"giving it 10s to bind"*) ;;
+  *) fail "a garbage PVC_BINDING_GRACE did not fall back to 10s: ${out}" ;;
 esac
 
 # 28. Readiness that flips during the final interval must not be missed.

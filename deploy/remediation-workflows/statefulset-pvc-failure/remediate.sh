@@ -306,6 +306,20 @@ create_pvc() {
   rm -f "${PVC_YAML}"
 }
 
+# The class a replacement claim would get must be knowable before anything is
+# created: an absent claim has no class of its own, so both refusals apply to the
+# absent case as well as to a Pending one.
+if [ "${EXISTING_PHASE}" != "Bound" ] && [ -z "${STORAGE_CLASS}" ] && [ "${SC_READABLE}" = "true" ]; then
+  if [ "${DEFAULT_SC_COUNT}" -gt 1 ]; then
+    echo "ERROR: ${DEFAULT_SC_COUNT} StorageClasses are marked default, so the claim's effective class cannot be determined. Set storageClassName on the volumeClaimTemplate or fix the cluster default before rerunning."
+    exit 1
+  fi
+  if [ -z "${EFFECTIVE_STORAGE_CLASS}" ]; then
+    echo "ERROR: The volumeClaimTemplate declares no storageClassName and the cluster has no default StorageClass, so a claim created here can never bind. Create a default StorageClass or set storageClassName on the volumeClaimTemplate."
+    exit 1
+  fi
+fi
+
 # A freshly created claim is Pending for a while even on a healthy cluster, so a
 # Pending claim that already asks for the right class is only evidence of a
 # provisioner fault after a grace period.
@@ -314,14 +328,6 @@ if [ "${EXISTING_PHASE}" = "Pending" ]; then
     -o jsonpath='{.spec.storageClassName}' 2>/dev/null || echo "")
   PVC_VOLUME_NAME=$(kubectl get pvc "${MISSING_PVC}" -n "${TARGET_RESOURCE_NAMESPACE}" \
     -o jsonpath='{.spec.volumeName}' 2>/dev/null || echo "")
-  if [ -z "${STORAGE_CLASS}" ] && [ "${SC_READABLE}" = "true" ] && [ "${DEFAULT_SC_COUNT}" -gt 1 ]; then
-    echo "ERROR: ${DEFAULT_SC_COUNT} StorageClasses are marked default, so the claim's effective class cannot be determined. Set storageClassName on the volumeClaimTemplate or fix the cluster default before rerunning."
-    exit 1
-  fi
-  if [ -z "${STORAGE_CLASS}" ] && [ "${SC_READABLE}" = "true" ] && [ -z "${EFFECTIVE_STORAGE_CLASS}" ]; then
-    echo "ERROR: PVC ${MISSING_PVC} requests no storage class and the cluster has no default StorageClass, so it can never bind. Create a default StorageClass or set storageClassName on the volumeClaimTemplate."
-    exit 1
-  fi
   if [ "${SC_READABLE}" = "true" ] && [ "${PVC_STORAGE_CLASS}" = "${EFFECTIVE_STORAGE_CLASS}" ] && [ -z "${PVC_VOLUME_NAME}" ]; then
     echo "PVC ${MISSING_PVC} already uses '${EFFECTIVE_STORAGE_CLASS}'; giving it ${PVC_BINDING_GRACE}s to bind before concluding the claim itself is at fault."
     GRACE=0
