@@ -260,6 +260,11 @@ case "${cmd}" in
       printf 'apply create\n' >> "${STATE}/actions.log"
     fi
     awk '/storageClassName:/ {print $2; exit}' "${file}" > "${STATE}/applied_storage_class"
+    if grep -q '^  storageClassName:' "${file}"; then
+      printf 'yes' > "${STATE}/applied_has_sc_key"
+    else
+      printf 'no' > "${STATE}/applied_has_sc_key"
+    fi
     awk '/volumeMode:/ {print $2; exit}' "${file}" > "${STATE}/applied_volume_mode"
     awk '/accessModes:/ {print $2; exit}' "${file}" > "${STATE}/applied_access_modes"
     awk '/^  namespace:/ {print $2; exit}' "${file}" > "${STATE}/applied_namespace"
@@ -373,6 +378,8 @@ grep -q '^apply create$' "${log}" \
   && fail "pre-scale annotation was not removed after a successful restore"
 [ "$(cat "${state}/applied_storage_class")" = "default" ] \
   || fail "recreated PVC did not get the volumeClaimTemplate storage class"
+[ "$(cat "${state}/applied_has_sc_key")" = "yes" ] \
+  || fail "recreated PVC omitted its storage class"
 [ "$(cat "${state}/applied_access_modes")" = "[ReadWriteOnce]" ] \
   || fail "recreated PVC did not copy the volumeClaimTemplate accessModes"
 [ "$(cat "${state}/applied_namespace")" = "demo-keystore" ] \
@@ -412,6 +419,8 @@ out="$(run_remediate "${state}" \
   MOCK_DS_REF_NAMESPACE=snap-ns 2>&1)" || fail "template-shape case exited non-zero: ${out}"
 [ -z "$(cat "${state}/applied_storage_class")" ] \
   || fail "an unset template storage class was replaced with a value"
+[ "$(cat "${state}/applied_has_sc_key")" = "no" ] \
+  || fail "an unset template storage class was emitted as an empty storageClassName (disables dynamic provisioning)"
 [ "$(cat "${state}/applied_volume_mode")" = "Block" ] \
   || fail "volumeMode was not copied from the volumeClaimTemplate"
 [ "$(cat "${state}/applied_datasource_kind")" = "dataSourceRef" ] \
@@ -927,6 +936,25 @@ case "${out}" in
   *"giving it 10s to bind"*) ;;
   *) fail "a garbage PVC_BINDING_GRACE did not fall back to 10s: ${out}" ;;
 esac
+
+# 33. A Bound claim must not hit the StorageClass refusals, even when the
+#     template declares no class and the cluster has no default.
+state="${TMP_DIR}/bound-no-default-sc"
+seed_state "${state}" "Bound" 3
+printf 'Bound' > "${state}/pvc_data-kv-store-0"
+printf 'Bound' > "${state}/pvc_data-kv-store-1"
+rc=0
+out="$(run_remediate "${state}" TARGET_PVC=data-kv-store-2 MOCK_STORAGE_CLASS='' \
+  MOCK_READY_FORCE=2 VERIFY_TIMEOUT=2 VERIFY_INTERVAL=1 2>&1)" || rc=$?
+case "${out}" in
+  *"no default StorageClass"*) fail "a Bound claim was refused for a missing default StorageClass: ${out}" ;;
+esac
+case "${out}" in
+  *"already exists and is Bound"*) ;;
+  *) fail "a Bound claim was not handled on the Bound path: ${out}" ;;
+esac
+grep -q 'delete pod kv-store-2' "${state}/actions.log" \
+  || fail "a Bound claim with a stuck pod was not rescheduled"
 
 # 28. Readiness that flips during the final interval must not be missed.
 state="${TMP_DIR}/flip-at-deadline"
