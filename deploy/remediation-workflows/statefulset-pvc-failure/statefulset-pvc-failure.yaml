@@ -59,7 +59,7 @@ metadata:
 spec:
   # Fix StatefulSet PVC Workflow Schema - Job Backend (BR-WORKFLOW-004)
   # Scenario: #137 -- StatefulSet PVC deleted -> pod stuck Pending -> recreate PVC
-  version: "1.6.3"
+  version: "1.6.4"
   description:
     what: "Recreates a missing or non-Bound PVC for a StatefulSet so the stuck pod can be scheduled"
     whenToUse: "When a StatefulSet pod is stuck in Pending because its PVC has been deleted, is Pending on a StorageClass other than the volumeClaimTemplate's, or is otherwise not Bound"
@@ -81,7 +81,7 @@ spec:
   execution:
     engine: job
     serviceAccountName: fix-statefulset-pvc-v1-runner
-    bundle: quay.io/kubernaut-cicd/test-workflows/fix-statefulset-pvc-job@sha256:ab8484657a797eb3193e9a1a35f63e3ee861717c5c506463252e74b1aa03c525
+    bundle: quay.io/kubernaut-cicd/test-workflows/fix-statefulset-pvc-job@sha256:d1509945391cce25c70dfa6b23ddeb8aece9384996df1d1b11ca899e7401bc45
   parameters:
     - name: TARGET_RESOURCE_NAMESPACE
       type: string

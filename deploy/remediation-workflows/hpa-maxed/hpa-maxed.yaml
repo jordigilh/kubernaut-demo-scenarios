@@ -46,7 +46,7 @@ metadata:
 spec:
   # Patch HPA Workflow Schema - Job Backend (BR-WORKFLOW-004)
   # Scenario: #123 -- HPA at maxReplicas -> temporarily raise ceiling
-  version: "1.6.3"
+  version: "1.6.4"
   description:
     what: "Temporarily increases the maxReplicas value of an HPA to allow scaling beyond the current ceiling"
     whenToUse: "When an HPA has reached its maxReplicas limit and the deployment is still under resource pressure from a legitimate traffic spike"
@@ -68,7 +68,7 @@ spec:
   execution:
     engine: job
     serviceAccountName: patch-hpa-v1-runner
-    bundle: quay.io/kubernaut-cicd/test-workflows/patch-hpa-job@sha256:117ad82b7fe84b98c505c7a8dfcdaea393245cd738f6e8418586db4ebf302399
+    bundle: quay.io/kubernaut-cicd/test-workflows/patch-hpa-job@sha256:db34eabb00c0e6e81d36f35b9f65e81638e4d1cc854252492691cf3f9e954b25
   parameters:
     - name: TARGET_RESOURCE_NAMESPACE
       type: string

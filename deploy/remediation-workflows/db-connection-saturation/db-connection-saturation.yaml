@@ -50,7 +50,7 @@ metadata:
   name: increase-db-connections-v1
   namespace: kubernaut-system
 spec:
-  version: "1.6.3"
+  version: "1.6.4"
   description:
     what: >
       Increases the PostgreSQL max_connections limit by patching the database
@@ -84,7 +84,7 @@ spec:
   execution:
     engine: job
     serviceAccountName: increase-db-connections-v1-runner
-    bundle: quay.io/kubernaut-cicd/test-workflows/increase-db-connections-job@sha256:31581b1215f6af380ed8a829430c031a3077bd30cccceb4bab7880667b54c5eb
+    bundle: quay.io/kubernaut-cicd/test-workflows/increase-db-connections-job@sha256:fb7f03ef2384458154979dbdc40ec94a923c523b3ca319feb51ebf0869d1ddcd
 
   parameters:
     - name: TARGET_RESOURCE_NAMESPACE
