@@ -44,7 +44,7 @@ spec:
   # GitOps forward-change workflow for operator-oomkill-informer (#446).
   # This is deliberately separate from the generic direct-patch workflow so
   # non-GitOps scenarios retain their existing execution contract.
-  version: "1.0.7"
+  version: "1.0.8"
   description:
     what: "Proposes a reviewed GitOps change that increases an operator Deployment's memory limit by a fixed 128Mi increment on each remediation run after an informer-cache OOM"
     whenToUse: "When an OOMKilled Deployment is managed by Argo CD and the desired-state change must pass a human-reviewed pull request before it reaches the workload cluster; each run adds exactly 128Mi to the current memory limit"
@@ -66,7 +66,7 @@ spec:
     # Repository credentials and Argo CD API access are hub-side. The signal
     # and the Deployment being changed remain on the spoke.
     clusterId: hub
-    bundle: quay.io/kubernaut-cicd/test-workflows/increase-memory-limits-gitops-job@sha256:9a9b1f81abbe6452e90caf50fe1fa82cde9b2b9bf6270b9d7b66156959f6c1c9
+    bundle: quay.io/kubernaut-cicd/test-workflows/increase-memory-limits-gitops-job@sha256:e00bb320e571dbe2f6b844cea3d5b979b43663ab354658af00545aa297d7cd2b
   dependencies:
     secrets:
     - name: gitea-repo-creds

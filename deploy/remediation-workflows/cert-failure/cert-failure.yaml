@@ -49,7 +49,7 @@ metadata:
 spec:
   # Fix Certificate Workflow Schema - Job Backend (BR-WORKFLOW-004)
   # Scenario: #133 -- cert-manager Certificate NotReady -> recreate CA Secret
-  version: "1.6.3"
+  version: "1.6.4"
   description:
     what: "Recreates the CA Secret backing a cert-manager ClusterIssuer to restore certificate issuance"
     whenToUse: "When a cert-manager Certificate is stuck in NotReady because the CA Secret has been deleted or corrupted. Supply the issuer name in ISSUER_NAME and issuer kind in ISSUER_KIND so the job can locate the CA Secret."
@@ -68,7 +68,7 @@ spec:
   execution:
     engine: job
     serviceAccountName: fix-certificate-v1-runner
-    bundle: quay.io/kubernaut-cicd/test-workflows/fix-certificate-job@sha256:dccbd99c315ac67d318b95c363e53209e903a7a7c1d20d9b81a5b416aa729250
+    bundle: quay.io/kubernaut-cicd/test-workflows/fix-certificate-job@sha256:54628d83160608385c13c86b360ca2b74a6b7c78324b8d003b8d7b4bc8160edc
   parameters:
     - name: TARGET_RESOURCE_NAMESPACE
       type: string

@@ -43,7 +43,7 @@ metadata:
 spec:
   # GitOps Revert Workflow Schema - Job Backend (BR-WORKFLOW-004)
   # Scenario: #125 -- GitOps drift remediation (ArgoCD + Gitea)
-  version: "1.6.4"
+  version: "1.6.5"
   description:
     what: "Reverts the current synchronized source revision in a GitOps-managed repository, including delayed workload regressions and PR merge commits, to restore the previous desired state"
     whenToUse: "When a GitOps-managed workload has a failure or recurrence that is plausibly caused by a recent desired-state or version change, including delayed regressions after a rollout or repeated in-cluster remediations that GitOps would overwrite. The execution Job discovers the ArgoCD/Flux-synchronized revision and validates a previously synchronized parent before pushing."
@@ -71,7 +71,7 @@ spec:
     # for environments whose hub id is not "hub". Single-cluster deployments
     # run it locally: non-fleet WE ignores the id (kubernaut#2378).
     clusterId: hub
-    bundle: quay.io/kubernaut-cicd/test-workflows/git-revert-job@sha256:19a253d2ad2d537303bfd876dd7dbe23d96f585008071b809075e94d12041a4d
+    bundle: quay.io/kubernaut-cicd/test-workflows/git-revert-job@sha256:f949fbedc6c60928e17bb5e6ac85be7d7da1e4d352d439eab4cc780972b57d0d
 
   dependencies:
     secrets:
