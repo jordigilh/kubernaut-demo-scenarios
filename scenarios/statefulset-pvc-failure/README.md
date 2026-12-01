@@ -67,8 +67,35 @@ The `inject-pvc-issue.sh` script:
 3. Creates a replacement PVC with StorageClass `broken-storage-class` (doesn't exist)
 4. Scales back to 3 replicas — `kv-store-2` recreated but stuck in Pending
 
-The workflow detects the non-Bound PVC, deletes it, recreates it with the cluster
-default StorageClass, and the pod recovers.
+The workflow selects the non-Bound PVC and replaces it without racing the
+StatefulSet controller: it scales the StatefulSet below the affected ordinal
+(recording the original count in a `kubernaut.ai/pre-scale-replicas` annotation),
+deletes the stuck pod and the broken PVC, recreates the PVC from the
+`volumeClaimTemplate` (storage class, access modes, volume mode and data source),
+then restores the replica count. The pod recovers and the workflow verifies that
+the PVC is `Bound` before reporting success.
+
+It refuses, with an explicit reason, instead of guessing:
+
+- a claim that already requests the template's storage class and still has not
+  bound after `PVC_BINDING_GRACE` seconds (default 10) — the message points at
+  the provisioner, the claim's events and pod schedulability, because a
+  `WaitForFirstConsumer` claim only binds once its pod is scheduled;
+- a cluster with more than one default StorageClass (the effective class is
+  unknowable);
+- a StatefulSet with `persistentVolumeClaimRetentionPolicy.whenScaled: Delete`,
+  because scaling down to release a stuck ordinal would delete the claims of the
+  higher — healthy — ordinals;
+- a StatefulSet with anything other than exactly one `volumeClaimTemplate`, or a
+  PVC name that does not follow `<template>-<statefulset>-<ordinal>`.
+
+When the template declares no `storageClassName` and the cluster has no default,
+the replacement claim is created classless with a warning: it binds only to a
+matching static `PersistentVolume`. An explicit `storageClassName: ""` on the
+template is reproduced verbatim rather than replaced by the cluster default.
+
+`VERIFY_TIMEOUT`, `VERIFY_INTERVAL` and `PVC_BINDING_GRACE` are internal knobs of
+the script; the workflow parameters are only the target resource ones.
 
 ## Prerequisites
 
@@ -96,9 +123,17 @@ scoped permissions (created automatically when workflows are seeded via
 
 | API group | Resources | Verbs |
 |-----------|-----------|-------|
-| apps | statefulsets | get, list |
-| core | persistentvolumeclaims | get, list, create, delete |
-| core | pods | get, list, delete |
+| apps | statefulsets | get, list, watch, patch |
+| apps | statefulsets/scale | get, update, patch |
+| core | persistentvolumeclaims | get, list, watch, create, patch, delete |
+| core | pods | get, list, watch, delete |
+| storage.k8s.io | storageclasses | get, list |
+
+`statefulsets/scale` is required because `kubectl scale` authorizes the scale
+subresource separately, `patch` on `statefulsets` is used for the
+`kubernaut.ai/pre-scale-replicas` marker that lets an interrupted run restore the
+replica count, and `storageclasses` is read only when the template declares no
+storage class (to compare a Pending claim against the cluster default).
 
 ## Running the Scenario
 
