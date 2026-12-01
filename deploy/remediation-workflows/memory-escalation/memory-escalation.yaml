@@ -46,7 +46,9 @@ metadata:
 spec:
   # Increase Memory Limits Workflow Schema - Job Backend (BR-WORKFLOW-004)
   # Scenario: Memory escalation -- increase limits to prevent OOMKill
-  version: "1.6.0"
+  # 1.6.1/1.6.2 are already claimed by the unmerged issue-446 GitOps-exclusion
+  # branch for this same workflow, so this labels-only change takes 1.6.3.
+  version: "1.6.3"
   description:
     what: "Increases the memory limits of a deployment's containers to prevent OOMKill events. Doubles the current memory limit by default."
     whenToUse: "When containers in a non-GitOps-managed Deployment are being OOMKilled because the memory limit is too low for the workload requirements. For ArgoCD/Flux-managed workloads, use the GitOps-specific increase-memory-limits-gitops-v1 workflow so the desired-state change is reviewed and reconciled through the source repository."
@@ -56,7 +58,12 @@ spec:
   actionType: IncreaseMemoryLimits
   
   labels:
-    severity: [critical, high]
+    # warning included: a ContainerOOMKilling / ContainerMemoryExhaustionPredicted
+    # signal on a Deployment is remediable by raising limits before the kubelet
+    # kills the container. Excluding warning made this workflow invisible to the
+    # catalog for the memory-eater (warning) fixture and the severity-misdirection
+    # scenario (see #473); graceful-restart-v1 already spans info..critical.
+    severity: [critical, high, warning]
     environment: [production, staging]
     component: [apps/v1/Deployment]
     priority: "*"
