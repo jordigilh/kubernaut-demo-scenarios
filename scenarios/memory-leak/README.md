@@ -22,7 +22,7 @@ predict_linear(container_memory_working_set_bytes[5m], 1800)
   > kube_pod_container_resource_limits{resource="memory"}
   → ContainerMemoryExhaustionPredicted alert (severity: warning)
   → AlertManager webhook → Gateway → RemediationRequest
-  → Signal Processing (severity=warning, env=production)
+  → Signal Processing (severity=warning, env=staging)
   → AI Analysis (KA + Claude Sonnet 4 on Vertex AI)
     → LLM identifies linear memory growth in "data-processor" container
     → Contributing factors: continuous allocation, memory-backed emptyDir, unbounded writes
