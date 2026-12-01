@@ -638,7 +638,7 @@ echo "==> Tuning RO timing for webhook-based GitOps (gitOpsSyncDelay=30s, stabil
 kubectl get configmap remediationorchestrator-config -n "${PLATFORM_NS}" -o yaml \
   | sed 's/gitOpsSyncDelay: "3m"/gitOpsSyncDelay: "30s"/' \
   | sed 's/gitOpsSyncDelay: "1m"/gitOpsSyncDelay: "30s"/' \
-  | sed 's/stabilizationWindow: "5m"/stabilizationWindow: "3m"/' \
+  | sed 's/stabilizationWindow: "[^"]*"/stabilizationWindow: "3m"/' \
   | sed 's/proactiveAlertDelay: "5m"/proactiveAlertDelay: "3m"/' \
   | kubectl apply -f - >/dev/null 2>&1
 kubectl rollout restart deploy/remediationorchestrator-controller -n "${PLATFORM_NS}" >/dev/null 2>&1

@@ -28,7 +28,11 @@ data:
         flushInterval: "1s"
         maxRetries: 3
     effectivenessAssessment:
-      stabilizationWindow: "5m"
+      # E2E pacing (#471): match effectivenessMonitor.assessment.stabilizationWindow
+      # (30s, the kubernaut-validated minimum) so EffectivenessAssessments complete
+      # inside the live-lane Playwright verification window. The EA inherits this
+      # value from the RemediationOrchestrator, not from the monitor's own config.
+      stabilizationWindow: "30s"
 ---
 apiVersion: v1
 kind: ServiceAccount
