@@ -55,10 +55,16 @@ monitoring:
     enabled: true
     url: "http://kube-prometheus-stack-alertmanager.monitoring.svc:9093"
 
+# E2E pacing (#471): the EffectivenessAssessment inherits its stabilization
+# window from the RemediationOrchestrator (ADR-EM-001), whose chart default is
+# 5m. 30s is the kubernaut-validated minimum and matches the monitor's own
+# window on Kind, so assessments complete inside the live-lane window.
 remediationorchestrator:
   config:
     asyncPropagation:
       gitOpsSyncDelay: "30s"
+    effectivenessAssessment:
+      stabilizationWindow: "30s"
   containerSecurityContext:
     runAsUser: 65534
 
