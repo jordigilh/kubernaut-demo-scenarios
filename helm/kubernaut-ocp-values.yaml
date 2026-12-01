@@ -49,12 +49,19 @@ kubernautAgent:
 
 # Remediation Orchestrator: reduce gitOpsSyncDelay for webhook-based ArgoCD.
 # When using a Gitea->ArgoCD webhook, sync is near-instant; the default 3m is
-# unnecessary. Set to 30s to match Kind. Omit this block if your OCP deployment
-# does not use webhooks for ArgoCD sync.
+# unnecessary. Set to 30s to match Kind. Omit asyncPropagation if your OCP
+# deployment does not use webhooks for ArgoCD sync.
+#
+# effectivenessAssessment (#471): an EA inherits its window from the RO
+# (ADR-EM-001), NOT from the effectivenessMonitor block above. Keep it at or
+# above the 1m kube-state-metrics scrape interval so an assessment cannot score
+# against pre-remediation metrics.
 remediationorchestrator:
   config:
     asyncPropagation:
       gitOpsSyncDelay: "30s"
+    effectivenessAssessment:
+      stabilizationWindow: "120s"
 
 # PostgreSQL: use the Red Hat RHEL10 image for OCP (restricted-v2 SCC compatible).
 # Data directory is image-agnostic at /var/lib/kubernaut-pg/data (see kubernaut#464).
