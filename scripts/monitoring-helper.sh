@@ -238,39 +238,35 @@ _prom_query() {
         read -r prom_ns prom_pod <<< "$prom_info"
     fi
     prometheus_prepare_connection "${prom_ns}" "${prom_pod}" || {
-        echo '{"status":"error","errorType":"tls_config"}'
+        echo '{"status":"error","errorType":"connection"}'
         return
     }
 
     local encoded_query
     encoded_query=$(python3 -c \
         'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))' \
-        "$query" 2>/dev/null) || {
+        "${query}" 2>/dev/null) || {
         echo '{"status":"error","errorType":"query_encoding"}'
         return
     }
-    local query_url="${PROMETHEUS_SCHEME}://localhost:9090/api/v1/query?query=${encoded_query}"
-    local curl_args=(-sf --connect-timeout 5 "${query_url}")
-    if [ "${PROMETHEUS_SCHEME}" = "https" ]; then
-        curl_args+=(--cacert "${PROMETHEUS_CA_FILE}")
-    fi
 
     local result
-    result=$(_prometheus_run_with_timeout 15 kubectl exec \
-        -n "$prom_ns" "$prom_pod" -c prometheus -- \
-        curl "${curl_args[@]}" 2>/dev/null) && { echo "$result"; return; }
+    result=$(prometheus_api_get "${prom_ns}" "${prom_pod}" \
+        "/api/v1/query?query=${encoded_query}") && { echo "${result}"; return; }
 
     # Fallback: Kind Prometheus images lack curl; use promtool and wrap output
     # in JSON that _prom_result_count can parse.
     local pt_out
-    local promtool_args=(query instant "${PROMETHEUS_SCHEME}://localhost:9090" "$query")
+    local promtool_args=(query instant "${PROMETHEUS_SCHEME}://localhost:9090" "${query}")
     if [ "${PROMETHEUS_SCHEME}" = "https" ]; then
         promtool_args=(query instant "--http.config.file=${PROMETHEUS_HTTP_CONFIG_FILE}" \
-            "${PROMETHEUS_SCHEME}://localhost:9090" "$query")
+            "${PROMETHEUS_SCHEME}://localhost:9090" "${query}")
     fi
-    pt_out=$(_prometheus_run_with_timeout 15 kubectl exec \
-        -n "$prom_ns" "$prom_pod" -c prometheus -- \
-        promtool "${promtool_args[@]}" 2>/dev/null) || { echo '{"status":"error"}'; return; }
+    pt_out=$(kubectl exec -n "$prom_ns" "$prom_pod" -c prometheus -- \
+        promtool "${promtool_args[@]}" 2>/dev/null) || {
+        echo '{"status":"error","errorType":"query"}'
+        return
+    }
     if [ -z "$pt_out" ]; then
         echo '{"data":{"result":[]}}'
     else
@@ -475,9 +471,9 @@ _check_rule_loaded() {
     return 1
 }
 
-# Query Prometheus alert rules through the shared TLS-aware in-pod API client.
 _query_rules_for_alert() {
     local ns="$1" pod="$2" alert_name="$3"
+    # Use the same protocol-aware in-pod client as PromQL queries.
     prometheus_api_get "$ns" "$pod" "/api/v1/rules?type=alert" \
         | python3 -c "
 import sys, json

@@ -102,7 +102,7 @@ done
 echo "==> Restoring RO default timing..."
 kubectl get configmap remediationorchestrator-config -n "${PLATFORM_NS}" -o yaml \
   | sed 's/gitOpsSyncDelay: "1m"/gitOpsSyncDelay: "3m"/' \
-  | sed 's/stabilizationWindow: "3m"/stabilizationWindow: "5m"/' \
+  | sed 's/stabilizationWindow: "[^"]*"/stabilizationWindow: "30s"/' \
   | sed 's/proactiveAlertDelay: "3m"/proactiveAlertDelay: "5m"/' \
   | kubectl apply -f - >/dev/null 2>&1
 kubectl rollout restart deploy/remediationorchestrator-controller -n "${PLATFORM_NS}" >/dev/null 2>&1

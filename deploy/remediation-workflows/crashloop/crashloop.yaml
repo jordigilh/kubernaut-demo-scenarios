@@ -49,7 +49,7 @@ metadata:
 spec:
   # Rollback Deployment Workflow Schema - Job Backend (BR-WORKFLOW-004)
   # Scenario: #120 -- Bad release / spec change -> CrashLoopBackOff -> rollback
-  version: "1.6.3"
+  version: "1.6.4"
   description:
     what: "Rolls back a Deployment to its previous revision to recover from CrashLoopBackOff caused by a bad release or pod spec change"
     whenToUse: "When a Deployment enters CrashLoopBackOff because its pod spec was modified (image tag, command/args, env vars, volume mount references including ConfigMap name changes in the volume spec, or resource limits) and the previous revision was healthy. This is the correct choice when the Deployment spec itself changed -- rollback reverts the entire pod template to the last known-good revision. Includes cases where the volume references a different ConfigMap name than before (e.g. volumes[].configMap.name was changed)."
@@ -68,7 +68,7 @@ spec:
   execution:
     engine: job
     serviceAccountName: crashloop-rollback-v1-runner
-    bundle: quay.io/kubernaut-cicd/test-workflows/crashloop-rollback-job@sha256:a93bc19e5c6caf16c12396180cfa41b9c1e4e5a232ab0b493d42205ef2cb3827
+    bundle: quay.io/kubernaut-cicd/test-workflows/crashloop-rollback-job@sha256:eb6b6ba57a26933dd937ad086f1b4881a36cca5c73e674b34de79023cc2628ad
   parameters:
     - name: TARGET_RESOURCE_NAMESPACE
       type: string

@@ -47,7 +47,7 @@ metadata:
   name: crashloop-rollback-risk-v1
   namespace: kubernaut-system
 spec:
-  version: "1.6.3"
+  version: "1.6.4"
   description:
     what: "Rolls back a Deployment to its previous healthy revision to recover from CrashLoopBackOff caused by a bad configuration change (e.g., a poisoned ConfigMap) or a bad image change"
     whenToUse: "When a Deployment enters CrashLoopBackOff and the signal carries risk_tolerance=low. The root cause analysis must identify a Deployment as the target resource, since this workflow operates exclusively on Deployments by reverting to the last known-good pod template. This full rollback approach prioritizes safety over speed. Best for production teams that require guaranteed recovery with minimal risk."
@@ -69,7 +69,7 @@ spec:
   execution:
     engine: job
     serviceAccountName: crashloop-rollback-risk-v1-runner
-    bundle: quay.io/kubernaut-cicd/test-workflows/crashloop-rollback-job@sha256:a93bc19e5c6caf16c12396180cfa41b9c1e4e5a232ab0b493d42205ef2cb3827
+    bundle: quay.io/kubernaut-cicd/test-workflows/crashloop-rollback-job@sha256:eb6b6ba57a26933dd937ad086f1b4881a36cca5c73e674b34de79023cc2628ad
 
   parameters:
     - name: TARGET_RESOURCE_NAMESPACE

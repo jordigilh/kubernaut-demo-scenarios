@@ -50,7 +50,7 @@ metadata:
   name: fix-security-context-v1
   namespace: kubernaut-system
 spec:
-  version: "1.6.3"
+  version: "1.6.4"
   description:
     what: "Reverts a Deployment's SecurityContext to a known-good configuration that complies with the namespace's Security Context Constraints (SCC) policy, restoring pod creation"
     whenToUse: "When a Deployment has zero available replicas and the ReplicaSet shows FailedCreate events containing 'unable to validate against any security context constraint' or 'is not valid for the pod'. This indicates the pod spec requires capabilities (such as NET_ADMIN, SYS_PTRACE) or UID/GID settings (runAsUser: 0, privileged: true) that violate the namespace's SCC policy (typically restricted-v2 on OpenShift). The fix is to revert the SecurityContext to a compliant configuration, NOT to grant a more permissive SCC."
@@ -69,7 +69,7 @@ spec:
   execution:
     engine: job
     serviceAccountName: fix-security-context-v1-runner
-    bundle: quay.io/kubernaut-cicd/test-workflows/fix-security-context-job@sha256:f826c9999abbd9d2aa94e1e23f95d14ba84b54e69a92b4f8e552eb8641a170ce
+    bundle: quay.io/kubernaut-cicd/test-workflows/fix-security-context-job@sha256:ae67cf4060649ce29ddbdbf1ddb21e3ac545278f0772acf5f75c1d0bf3588360
   parameters:
     - name: TARGET_RESOURCE_NAMESPACE
       type: string
