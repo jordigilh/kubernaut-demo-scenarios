@@ -87,7 +87,7 @@
     "memory-leak": {
       "expected_bundle": "graceful-restart-v1",
       "expected_outcome": ["Remediated", "Inconclusive"],
-      "expected_severity": "high",
+      "expected_severity": "warning",
       "expected_target_kind": "Deployment",
       "expected_aa_phase": "Completed",
       "confidence_floor": 0.63,
@@ -95,7 +95,8 @@
       "approval_expected": false,
       "needs_human_review": false,
       "human_review_reason": null,
-      "signal": "ContainerOOMKilling"
+      "signal": "ContainerMemoryExhaustionPredicted",
+      "_note": "Scenario #129 is a predict_linear alert at warning severity paired with graceful-restart-v1 (which accepts info/warning). The previous entry (high + ContainerOOMKilling) was copied from an OOMKill scenario and never matched this fixture; recorded runs show RCA severity warning and graceful-restart-job selected with phase Completed."
     },
     "slo-burn": {
       "expected_bundle": ["proactive-rollback-v1", "rollback-deployment-v1", "crashloop-rollback-v1", "hotfix-config-production-v1"],
