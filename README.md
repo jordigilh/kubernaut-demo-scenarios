@@ -488,3 +488,12 @@ The `--investigation` filter is particularly useful for validating prompt change
 | **[Verification and Cleanup](docs/verification.md)** | Inspect pipeline status, monitoring, per-scenario cleanup, teardown |
 | **[Troubleshooting](docs/troubleshooting.md)** | Common issues and fixes |
 | **[Building Workflow Images](docs/building.md)** | For contributors rebuilding scenario OCI images |
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE).
+
+"Kubernaut" and the Kubernaut logo are unregistered trademarks of Jordi Gil. The
+Apache License 2.0 grants no right to use the name or logo. Forks and derivative
+distributions must use their own name. See
+[TRADEMARKS.md](https://github.com/jordigilh/kubernaut/blob/main/TRADEMARKS.md).
